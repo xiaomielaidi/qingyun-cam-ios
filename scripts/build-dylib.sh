@@ -28,12 +28,22 @@ FRAMEWORKS=(
     -framework Accelerate
 )
 
+announce_errors() {
+    local log="$1"
+    # Surface compiler/linker errors as GitHub Actions annotations (visible without opening raw logs).
+    grep -E "error:|fatal error:|ld: |undefined symbol|clang: error" "$log" | head -60 | while IFS= read -r line; do
+        line="$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')"
+        echo "::error::$line"
+    done
+}
+
 SRCS=(Sources/*.m)
 OUTPUTS=()
 for arch in $ARCHS; do
     out="$OUT/QingyunCam-$arch.dylib"
+    clog="$OUT/clang-$arch.log"
     echo "==> compiling $arch (iOS $MIN_IOS)"
-    xcrun --sdk iphoneos clang \
+    if ! xcrun --sdk iphoneos clang \
         -arch "$arch" \
         -miphoneos-version-min="$MIN_IOS" \
         -target "${arch}-apple-ios${MIN_IOS}" \
@@ -49,7 +59,13 @@ for arch in $ARCHS; do
         -install_name "@rpath/QingyunCam.dylib" \
         "${FRAMEWORKS[@]}" \
         -o "$out" \
-        "${SRCS[@]}"
+        "${SRCS[@]}" >"$clog" 2>&1; then
+        cat "$clog"
+        announce_errors "$clog"
+        echo "::error::clang failed for $arch"
+        exit 1
+    fi
+    cat "$clog"
     OUTPUTS+=("$out")
 done
 
