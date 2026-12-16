@@ -22,6 +22,16 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     NSString *_lanAudioStatus;
     NSString *_usbStatus;
 }
+- (void)startUSBServers;
+- (void)stopUSBServers;
+- (BOOL)usbTransportActive;
+- (void)updateUSBListeners;
+- (void)updateSources;
+- (void)stopLANSources;
+- (void)handleVideoChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload;
+- (void)handleAudioChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload;
+- (void)handleDecodedVideo:(CVPixelBufferRef)pixelBuffer;
+- (void)setupPreviewLink;
 @end
 
 @implementation QYController
@@ -201,7 +211,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
         uint16_t ppsLen = QYReadBE16(bytes + 2 + spsLen);
         if (payload.length < 4 + spsLen + ppsLen) return;
         NSData *pps = [payload subdataWithRange:NSMakeRange(4 + spsLen, ppsLen)];
-        QYLog(@"USB config SPS=%u bytes, PPS=%u bytes", spsLen, ppsLen);
+        QYLog(@"USB config SPS=%u bytes, PPS=%u bytes", (unsigned)spsLen, (unsigned)ppsLen);
         [_decoder setSPS:sps pps:pps];
         if (cfg.autoEnableUSB && !cfg.enabled) {
             dispatch_async(dispatch_get_main_queue(), ^{ [self setEnabled:YES]; });

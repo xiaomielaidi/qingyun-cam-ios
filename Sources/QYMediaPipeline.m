@@ -11,6 +11,8 @@
 #import <errno.h>
 #import <libkern/OSAtomic.h>
 #include <string.h>
+#include <math.h>
+#include <sys/time.h>
 #include <stdlib.h>
 
 #pragma mark - Helpers
@@ -36,6 +38,8 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     CIContext *_ciContext;
     CGColorSpaceRef _rgbColorSpace;
 }
+- (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
+- (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
 @end
 
 @implementation QYMediaPipeline
@@ -409,6 +413,10 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     CFAbsoluteTime _lastPlayAttempt;
     BOOL _restartScheduled;
 }
+- (void)setupPlayer;
+- (void)teardownPlayer;
+- (void)onTick:(CADisplayLink *)link;
+- (void)scheduleRestart;
 @end
 
 @implementation QYHLSVideoSource
@@ -535,6 +543,8 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     BOOL _gotResponse;
     BOOL _reconnectScheduled;
 }
+- (void)beginRequest;
+- (void)scheduleReconnect;
 @end
 
 @implementation QYHttpAudioSource
@@ -718,8 +728,6 @@ static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     if (st != noErr || !_session) {
         QYLog(@"VTDecompressionSessionCreate failed: %d", (int)st);
         _session = NULL;
-    } else {
-        VTSessionSetProperty(_session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
     }
     [_lock unlock];
 }

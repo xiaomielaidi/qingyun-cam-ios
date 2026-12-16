@@ -4,7 +4,6 @@
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <unistd.h>
-#import <objc/message.h>
 
 static const void *kQYVideoProxyKey = &kQYVideoProxyKey;
 static const void *kQYAudioProxyKey = &kQYAudioProxyKey;
@@ -141,36 +140,33 @@ static void qyPreviewSetSession(id self, SEL _cmd, AVCaptureSession *session) {
     }
 }
 
-static void QYSwizzle(Class cls, SEL sel, IMP newImp, void **origOut) {
+static IMP QYSwizzle(Class cls, SEL sel, IMP newImp) {
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) {
         QYLog(@"swizzle: method %@ not found on %@", NSStringFromSelector(sel), NSStringFromClass(cls));
-        return;
+        return NULL;
     }
-    if (origOut) *origOut = (void *)method_getImplementation(m);
+    IMP old = method_getImplementation(m);
     method_setImplementation(m, newImp);
+    return old;
 }
 
 __attribute__((constructor)) static void QYPluginInit(void) {
     @autoreleasepool {
         QYLog(@"plugin loaded pid=%d bundle=%@", getpid(), NSBundle.mainBundle.bundleIdentifier);
         [QYConfig shared];
-        QYSwizzle([AVCaptureVideoDataOutput class],
+        origSetVideoDelegate = (void (*)(id, SEL, id, dispatch_queue_t))QYSwizzle([AVCaptureVideoDataOutput class],
                   @selector(setSampleBufferDelegate:queue:),
-                  (IMP)qySetVideoDelegate,
-                  (void **)&origSetVideoDelegate);
-        QYSwizzle([AVCaptureAudioDataOutput class],
+                  (IMP)qySetVideoDelegate);
+        origSetAudioDelegate = (void (*)(id, SEL, id, dispatch_queue_t))QYSwizzle([AVCaptureAudioDataOutput class],
                   @selector(setSampleBufferDelegate:queue:),
-                  (IMP)qySetAudioDelegate,
-                  (void **)&origSetAudioDelegate);
-        QYSwizzle([AVCaptureVideoPreviewLayer class],
+                  (IMP)qySetAudioDelegate);
+        origPreviewInitWithSession = (id (*)(id, SEL, AVCaptureSession *))QYSwizzle([AVCaptureVideoPreviewLayer class],
                   @selector(initWithSession:),
-                  (IMP)qyPreviewInitWithSession,
-                  (void **)&origPreviewInitWithSession);
-        QYSwizzle([AVCaptureVideoPreviewLayer class],
+                  (IMP)qyPreviewInitWithSession);
+        origPreviewSetSession = (void (*)(id, SEL, AVCaptureSession *))QYSwizzle([AVCaptureVideoPreviewLayer class],
                   @selector(setSession:),
-                  (IMP)qyPreviewSetSession,
-                  (void **)&origPreviewSetSession);
+                  (IMP)qyPreviewSetSession);
         [[QYController shared] start];
         dispatch_async(dispatch_get_main_queue(), ^{
             [[QYOverlayController shared] show];

@@ -5,7 +5,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = QingyunCam
 QingyunCam_FILES = $(wildcard Sources/*.m)
-QingyunCam_CFLAGS = -fobjc-arc -O2 -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new
+QingyunCam_CFLAGS = -fobjc-arc -fobjc-exceptions -O2 -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new
 QingyunCam_FRAMEWORKS = UIKit Foundation AVFoundation CoreMedia CoreVideo VideoToolbox AudioToolbox CoreImage QuartzCore Accelerate
 
 include $(THEOS_MAKE_PATH)/tweak.mk

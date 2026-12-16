@@ -1,4 +1,5 @@
 #import "QYCommon.h"
+#import <stdarg.h>
 
 void QYLog(NSString *fmt, ...) {
     va_list args;

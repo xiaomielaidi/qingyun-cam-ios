@@ -2,6 +2,7 @@
 #define QYCommon_h
 
 #import <Foundation/Foundation.h>
+#import <stdint.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <AudioToolbox/AudioToolbox.h>
