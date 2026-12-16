@@ -80,7 +80,7 @@
 
 ### 方式 A：GitHub Actions（无需本地 Mac）
 
-把本目录推送到 GitHub 仓库，Actions 会自动运行 `.github/workflows/build.yml`，在 `macos-14` 上用 Xcode 编译并上传 `QingyunCam.dylib` 产物。
+把本目录推送到 GitHub 仓库，Actions 会自动运行 `.github/workflows/build.yml`，在 `macos-15` 上用 Xcode 编译并上传 `QingyunCam.dylib` 产物。
 
 ### 方式 B：macOS + Xcode 本机
 
