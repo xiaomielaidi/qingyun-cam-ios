@@ -24,6 +24,8 @@ FRAMEWORKS=(
     -framework VideoToolbox
     -framework AudioToolbox
     -framework CoreImage
+    -framework CoreGraphics
+    -framework CoreFoundation
     -framework QuartzCore
     -framework Accelerate
 )
@@ -31,7 +33,11 @@ FRAMEWORKS=(
 announce_errors() {
     local log="$1"
     # Surface compiler/linker errors as GitHub Actions annotations (visible without opening raw logs).
-    grep -E "error:|fatal error:|ld: |undefined symbol|clang: error" "$log" | head -60 | while IFS= read -r line; do
+    {
+        grep -E "error:|fatal error:|ld: |undefined symbol|clang: error" "$log" | head -40
+        grep -A30 "Undefined symbols" "$log" | head -40
+    } | while IFS= read -r line; do
+        [ -z "$line" ] && continue
         line="$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')"
         echo "::error::$line"
     done
