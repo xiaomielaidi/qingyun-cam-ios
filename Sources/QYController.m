@@ -1,0 +1,403 @@
+#import "QYController.h"
+#import "QYMediaPipeline.h"
+#import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
+
+static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
+
+@interface QYController () {
+    QYHLSVideoSource *_hlsSource;
+    QYHttpAudioSource *_httpAudioSource;
+    QYTCPServer *_videoServer;
+    QYTCPServer *_audioServer;
+    QYH264Decoder *_decoder;
+    NSHashTable *_previewLayers;
+    CADisplayLink *_previewLink;
+    BOOL _started;
+    NSString *_lanKey;
+    NSString *_usbKey;
+    BOOL _usbVideoConnected;
+    BOOL _usbAudioConnected;
+    NSString *_lanVideoStatus;
+    NSString *_lanAudioStatus;
+    NSString *_usbStatus;
+}
+@end
+
+@implementation QYController
+
++ (instancetype)shared {
+    static QYController *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[QYController alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _previewLayers = [NSHashTable weakObjectsHashTable];
+        _decoder = [[QYH264Decoder alloc] init];
+        _lanKey = @"";
+        _usbKey = @"";
+        _lanVideoStatus = @"未启动";
+        _lanAudioStatus = @"未启动";
+        _usbStatus = @"USB 监听未启动";
+        __weak typeof(self) weakSelf = self;
+        _decoder.onPixelBuffer = ^(CVPixelBufferRef pixelBuffer) {
+            [weakSelf handleDecodedVideo:pixelBuffer];
+        };
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(configDidChange:)
+                                                     name:QYConfigChangedNotification
+                                                   object:nil];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)start {
+    if (_started) return;
+    _started = YES;
+    QYLog(@"QYController start");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self setupPreviewLink];
+        [self updateUSBListeners];
+        [self updateSources];
+    });
+}
+
+- (void)configDidChange:(NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self updateUSBListeners];
+        [self updateSources];
+    });
+}
+
+- (BOOL)isEnabled {
+    return [QYConfig shared].enabled;
+}
+
+- (BOOL)isMicEnabled {
+    return [QYConfig shared].micEnabled;
+}
+
+- (void)setEnabled:(BOOL)enabled {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self setEnabled:enabled]; });
+        return;
+    }
+    QYConfig *cfg = [QYConfig shared];
+    if (cfg.enabled == enabled) return;
+    cfg.enabled = enabled;
+    if (enabled) {
+        [[QYMediaPipeline shared] resetAudio];
+    }
+    [cfg save];
+}
+
+- (void)setMicEnabled:(BOOL)enabled {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self setMicEnabled:enabled]; });
+        return;
+    }
+    QYConfig *cfg = [QYConfig shared];
+    if (cfg.micEnabled == enabled) return;
+    cfg.micEnabled = enabled;
+    [cfg save];
+}
+
+- (void)applyConfigAndRestart {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self applyConfigAndRestart]; });
+        return;
+    }
+    QYConfig *cfg = [QYConfig shared];
+    // Force LAN sources to be rebuilt with the new host/ports.
+    _lanKey = @"__force__";
+    [[QYMediaPipeline shared] resetAudio];
+    [[QYMediaPipeline shared] resetVideo];
+    [self updateUSBListeners];
+    [self updateSources];
+}
+
+#pragma mark - USB direct mode
+
+- (void)updateUSBListeners {
+    QYConfig *cfg = [QYConfig shared];
+    NSString *key = [NSString stringWithFormat:@"%ld|%ld", (long)cfg.videoPort, (long)cfg.audioPort];
+    if ([key isEqualToString:_usbKey] && _videoServer && _audioServer) return;
+    _usbKey = key;
+    [self stopUSBServers];
+    [self startUSBServers];
+}
+
+- (void)startUSBServers {
+    QYConfig *cfg = [QYConfig shared];
+    __weak typeof(self) weakSelf = self;
+    _videoServer = [[QYTCPServer alloc] initWithPort:(int)cfg.videoPort];
+    _videoServer.onPacket = ^(uint8_t type, uint8_t flags, uint64_t timestampMs, NSData *payload) {
+        [weakSelf handleVideoChannelPacketType:type flags:flags timestamp:timestampMs payload:payload];
+    };
+    _videoServer.onConnectionState = ^(BOOL connected, NSString *peer) {
+        if (connected) {
+            QYLog(@"USB video client connected: %@", peer);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            QYController *strongSelf = weakSelf;
+            if (strongSelf) {
+                strongSelf->_usbVideoConnected = connected;
+                strongSelf->_usbStatus = connected ? @"USB 画面通道已连接" : @"USB 等待电脑连接";
+            }
+        });
+    };
+    _audioServer = [[QYTCPServer alloc] initWithPort:(int)cfg.audioPort];
+    _audioServer.onPacket = ^(uint8_t type, uint8_t flags, uint64_t timestampMs, NSData *payload) {
+        [weakSelf handleAudioChannelPacketType:type flags:flags timestamp:timestampMs payload:payload];
+    };
+    _audioServer.onConnectionState = ^(BOOL connected, NSString *peer) {
+        if (connected) {
+            QYLog(@"USB audio client connected: %@", peer);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            QYController *strongSelf = weakSelf;
+            if (strongSelf) {
+                strongSelf->_usbAudioConnected = connected;
+                if (connected && strongSelf->_usbStatus.length == 0) strongSelf->_usbStatus = @"USB 声音通道已连接";
+            }
+        });
+    };
+    [_videoServer start];
+    [_audioServer start];
+    _usbStatus = [NSString stringWithFormat:@"USB 等待电脑连接 %ld/%ld", (long)cfg.videoPort, (long)cfg.audioPort];
+}
+
+- (void)stopUSBServers {
+    [_videoServer stop];
+    [_audioServer stop];
+    _videoServer = nil;
+    _audioServer = nil;
+}
+
+- (BOOL)usbTransportActive {
+    QYConfig *cfg = [QYConfig shared];
+    return ![cfg.transport isEqualToString:@"lan"];
+}
+
+- (void)handleVideoChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload {
+    if (![self usbTransportActive]) return;
+    QYConfig *cfg = [QYConfig shared];
+    if (type == QY_PKT_CONFIG) {
+        if (payload.length < 4) return;
+        const uint8_t *bytes = payload.bytes;
+        uint16_t spsLen = QYReadBE16(bytes);
+        if (payload.length < 2 + spsLen + 2) return;
+        NSData *sps = [payload subdataWithRange:NSMakeRange(2, spsLen)];
+        uint16_t ppsLen = QYReadBE16(bytes + 2 + spsLen);
+        if (payload.length < 4 + spsLen + ppsLen) return;
+        NSData *pps = [payload subdataWithRange:NSMakeRange(4 + spsLen, ppsLen)];
+        QYLog(@"USB config SPS=%u bytes, PPS=%u bytes", spsLen, ppsLen);
+        [_decoder setSPS:sps pps:pps];
+        if (cfg.autoEnableUSB && !cfg.enabled) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [self setEnabled:YES]; });
+        }
+    } else if (type == QY_PKT_VIDEO) {
+        if (payload.length == 0) return;
+        [_decoder decodeAVCCPayload:payload];
+    } else if (type == QY_PKT_HEARTBEAT) {
+        // heartbeat, keep alive
+    }
+}
+
+- (void)handleDecodedVideo:(CVPixelBufferRef)pixelBuffer {
+    QYConfig *cfg = [QYConfig shared];
+    if ([cfg.transport isEqualToString:@"lan"]) return;
+    [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
+    if (cfg.autoEnableUSB && !cfg.enabled) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self setEnabled:YES]; });
+    }
+}
+
+- (void)handleAudioChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload {
+    if (![self usbTransportActive]) return;
+    if (type == QY_PKT_AUDIO && payload.length > 0) {
+        [[QYMediaPipeline shared] appendAudioPCM:payload];
+        QYConfig *cfg = [QYConfig shared];
+        if (cfg.autoEnableUSB && !cfg.micEnabled) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                QYConfig *c = [QYConfig shared];
+                if (c.autoEnableUSB && !c.micEnabled) { c.micEnabled = YES; [c save]; }
+            });
+        }
+    }
+}
+
+#pragma mark - LAN mode
+
+- (void)stopLANSources {
+    [_hlsSource stop];
+    [_httpAudioSource stop];
+    _hlsSource = nil;
+    _httpAudioSource = nil;
+    _lanVideoStatus = @"未启动";
+    _lanAudioStatus = @"未启动";
+}
+
+- (void)updateSources {
+    QYConfig *cfg = [QYConfig shared];
+    BOOL wantLAN = cfg.enabled && ![cfg.transport isEqualToString:@"usb"];
+    NSURL *hlsURL = [cfg hlsURL];
+    NSURL *audioURL = [cfg httpAudioURL];
+    NSString *key = [NSString stringWithFormat:@"%d|%@|%@", wantLAN, hlsURL.absoluteString ?: @"", audioURL.absoluteString ?: @""];
+    if ([key isEqualToString:_lanKey]) return;
+
+    BOOL wasLAN = (_hlsSource != nil || _httpAudioSource != nil);
+    _lanKey = key;
+
+    if (!wantLAN) {
+        if (wasLAN) [self stopLANSources];
+        return;
+    }
+    if (!hlsURL || !audioURL) {
+        _lanVideoStatus = @"未填写电脑 IP";
+        _lanAudioStatus = @"未填写电脑 IP";
+        return;
+    }
+    if (wasLAN) [self stopLANSources];
+
+    __weak typeof(self) weakSelf = self;
+    _hlsSource = [[QYHLSVideoSource alloc] initWithURL:hlsURL];
+    _hlsSource.onPixelBuffer = ^(CVPixelBufferRef pixelBuffer) {
+        if (weakSelf) [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
+    };
+    _hlsSource.onStatus = ^(NSString *status) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            QYController *strongSelf = weakSelf;
+            if (strongSelf) strongSelf->_lanVideoStatus = status ?: @"";
+        });
+    };
+    _httpAudioSource = [[QYHttpAudioSource alloc] initWithURL:audioURL];
+    _httpAudioSource.onData = ^(NSData *data) {
+        [[QYMediaPipeline shared] appendAudioPCM:data];
+    };
+    _httpAudioSource.onStatus = ^(NSString *status) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            QYController *strongSelf = weakSelf;
+            if (strongSelf) strongSelf->_lanAudioStatus = status ?: @"";
+        });
+    };
+    [_hlsSource start];
+    [_httpAudioSource start];
+}
+
+#pragma mark - Hook entry points
+
+- (CMSampleBufferRef)newVideoSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED {
+    QYConfig *cfg = [QYConfig shared];
+    if (!cfg.enabled) return NULL;
+    QYMediaPipeline *pipeline = [QYMediaPipeline shared];
+    if (![pipeline videoReady]) return NULL;
+    return [pipeline newVideoSampleBufferForOriginal:original];
+}
+
+- (CMSampleBufferRef)newAudioSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED {
+    QYConfig *cfg = [QYConfig shared];
+    if (!cfg.enabled || !cfg.micEnabled) return NULL;
+    QYMediaPipeline *pipeline = [QYMediaPipeline shared];
+    if (![pipeline audioReady]) return NULL;
+    return [pipeline newAudioSampleBufferForOriginal:original];
+}
+
+#pragma mark - Preview overlay
+
+- (void)setupPreviewLink {
+    if (_previewLink) return;
+    _previewLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onPreviewTick:)];
+    _previewLink.preferredFramesPerSecond = 30;
+    [_previewLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+- (void)registerPreviewLayer:(AVCaptureVideoPreviewLayer *)previewLayer {
+    if (!previewLayer) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!previewLayer) return;
+        @synchronized (self->_previewLayers) {
+            [self->_previewLayers addObject:previewLayer];
+        }
+        AVSampleBufferDisplayLayer *dl = objc_getAssociatedObject(previewLayer, kQYPreviewDisplayLayerKey);
+        if (!dl) {
+            dl = [[AVSampleBufferDisplayLayer alloc] init];
+            dl.videoGravity = AVLayerVideoGravityResizeAspectFill;
+            dl.backgroundColor = [UIColor blackColor].CGColor;
+            dl.hidden = YES;
+            objc_setAssociatedObject(previewLayer, kQYPreviewDisplayLayerKey, dl, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            QYLog(@"attached preview overlay to %@", previewLayer);
+        }
+        dl.frame = previewLayer.bounds;
+        if (dl.superlayer != previewLayer) {
+            [previewLayer addSublayer:dl];
+        }
+    });
+}
+
+- (void)onPreviewTick:(CADisplayLink *)link {
+    NSArray *layers;
+    @synchronized (_previewLayers) {
+        layers = [_previewLayers.allObjects copy];
+    }
+    if (layers.count == 0) return;
+    QYConfig *cfg = [QYConfig shared];
+    BOOL show = cfg.enabled && [[QYMediaPipeline shared] videoReady];
+    CMSampleBufferRef sampleBuffer = NULL;
+    if (show) {
+        sampleBuffer = [[QYMediaPipeline shared] newDisplaySampleBufferFromLatestVideo];
+    }
+    for (AVCaptureVideoPreviewLayer *preview in layers) {
+        AVSampleBufferDisplayLayer *dl = objc_getAssociatedObject(preview, kQYPreviewDisplayLayerKey);
+        if (!dl) continue;
+        if (dl.superlayer != preview) {
+            dl.frame = preview.bounds;
+            [preview addSublayer:dl];
+        } else if (!CGRectEqualToRect(dl.frame, preview.bounds)) {
+            dl.frame = preview.bounds;
+        }
+        if (!show || !sampleBuffer) {
+            dl.hidden = YES;
+            continue;
+        }
+        dl.hidden = NO;
+        if (dl.status == AVQueuedSampleBufferRenderingStatusFailed) {
+            [dl flush];
+        }
+        if (dl.readyForMoreMediaData) {
+            [dl enqueueSampleBuffer:sampleBuffer];
+        }
+    }
+    if (sampleBuffer) CFRelease(sampleBuffer);
+}
+
+#pragma mark - Status
+
+- (NSString *)statusText {
+    QYConfig *cfg = [QYConfig shared];
+    QYMediaPipeline *pipeline = [QYMediaPipeline shared];
+    NSString *state = cfg.enabled ? @"已开启" : @"未开启";
+    return [NSString stringWithFormat:
+            @"开关: %@  麦克风: %@\n传输模式: %@\n电脑: %@\n视频: %@\n音频: %@\nLAN视频: %@\nLAN音频: %@\nUSB: %@",
+            state,
+            cfg.micEnabled ? @"替换" : @"原声",
+            [cfg transportDisplayName],
+            cfg.pcHost ?: @"",
+            [pipeline videoInfoString],
+            [pipeline audioInfoString],
+            _lanVideoStatus ?: @"-",
+            _lanAudioStatus ?: @"-",
+            _usbStatus ?: @"-"];
+}
+
+@end

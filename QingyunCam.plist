@@ -1,0 +1,9 @@
+{
+    Filter = {
+        Bundles = (
+            "com.ss.iphone.ugc.Aweme",
+            "com.jiangjia.gif",
+            "com.ss.iphone.ugc.Ame"
+        );
+    };
+}

@@ -1,0 +1,179 @@
+#import "QYCommon.h"
+#import "QYController.h"
+#import "QYOverlay.h"
+#import <AVFoundation/AVFoundation.h>
+#import <objc/runtime.h>
+#import <unistd.h>
+#import <objc/message.h>
+
+static const void *kQYVideoProxyKey = &kQYVideoProxyKey;
+static const void *kQYAudioProxyKey = &kQYAudioProxyKey;
+
+@class QYVideoDelegateProxy;
+@class QYAudioDelegateProxy;
+
+#pragma mark - Video delegate proxy
+
+@interface QYVideoDelegateProxy : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property (nonatomic, strong) id originalDelegate;
+@property (nonatomic, weak) AVCaptureVideoDataOutput *output;
+@end
+
+@implementation QYVideoDelegateProxy
+
+- (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
+    id delegate = self.originalDelegate;
+    CMSampleBufferRef replacement = NULL;
+    @try {
+        replacement = [[QYController shared] newVideoSampleBufferForOriginal:sampleBuffer];
+    } @catch (NSException *e) {
+        QYLog(@"substitute video exception: %@", e);
+    }
+    CMSampleBufferRef toSend = replacement ? replacement : sampleBuffer;
+    if ([delegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+        [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+    }
+    if (replacement) CFRelease(replacement);
+}
+
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if ([super respondsToSelector:aSelector]) return YES;
+    return [self.originalDelegate respondsToSelector:aSelector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    if ([self.originalDelegate respondsToSelector:aSelector]) return self.originalDelegate;
+    return [super forwardingTargetForSelector:aSelector];
+}
+
+@end
+
+#pragma mark - Audio delegate proxy
+
+@interface QYAudioDelegateProxy : NSObject <AVCaptureAudioDataOutputSampleBufferDelegate>
+@property (nonatomic, strong) id originalDelegate;
+@property (nonatomic, weak) AVCaptureAudioDataOutput *output;
+@end
+
+@implementation QYAudioDelegateProxy
+
+- (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
+    id delegate = self.originalDelegate;
+    CMSampleBufferRef replacement = NULL;
+    @try {
+        replacement = [[QYController shared] newAudioSampleBufferForOriginal:sampleBuffer];
+    } @catch (NSException *e) {
+        QYLog(@"substitute audio exception: %@", e);
+    }
+    CMSampleBufferRef toSend = replacement ? replacement : sampleBuffer;
+    if ([delegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+        [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+    }
+    if (replacement) CFRelease(replacement);
+}
+
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if ([super respondsToSelector:aSelector]) return YES;
+    return [self.originalDelegate respondsToSelector:aSelector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    if ([self.originalDelegate respondsToSelector:aSelector]) return self.originalDelegate;
+    return [super forwardingTargetForSelector:aSelector];
+}
+
+@end
+
+#pragma mark - Swizzles
+
+static void (*origSetVideoDelegate)(id, SEL, id, dispatch_queue_t) = NULL;
+static void qySetVideoDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
+    if (!delegate) {
+        objc_setAssociatedObject(self, kQYVideoProxyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (origSetVideoDelegate) origSetVideoDelegate(self, _cmd, nil, queue);
+        return;
+    }
+    if ([delegate isKindOfClass:[QYVideoDelegateProxy class]]) {
+        if (origSetVideoDelegate) origSetVideoDelegate(self, _cmd, delegate, queue);
+        return;
+    }
+    QYVideoDelegateProxy *proxy = [[QYVideoDelegateProxy alloc] init];
+    proxy.originalDelegate = delegate;
+    proxy.output = (AVCaptureVideoDataOutput *)self;
+    objc_setAssociatedObject(self, kQYVideoProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (origSetVideoDelegate) origSetVideoDelegate(self, _cmd, proxy, queue);
+}
+
+static void (*origSetAudioDelegate)(id, SEL, id, dispatch_queue_t) = NULL;
+static void qySetAudioDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
+    if (!delegate) {
+        objc_setAssociatedObject(self, kQYAudioProxyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (origSetAudioDelegate) origSetAudioDelegate(self, _cmd, nil, queue);
+        return;
+    }
+    if ([delegate isKindOfClass:[QYAudioDelegateProxy class]]) {
+        if (origSetAudioDelegate) origSetAudioDelegate(self, _cmd, delegate, queue);
+        return;
+    }
+    QYAudioDelegateProxy *proxy = [[QYAudioDelegateProxy alloc] init];
+    proxy.originalDelegate = delegate;
+    proxy.output = (AVCaptureAudioDataOutput *)self;
+    objc_setAssociatedObject(self, kQYAudioProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (origSetAudioDelegate) origSetAudioDelegate(self, _cmd, proxy, queue);
+}
+
+static id (*origPreviewInitWithSession)(id, SEL, AVCaptureSession *) = NULL;
+static id qyPreviewInitWithSession(id self, SEL _cmd, AVCaptureSession *session) {
+    self = origPreviewInitWithSession(self, _cmd, session);
+    if (self) {
+        [[QYController shared] registerPreviewLayer:(AVCaptureVideoPreviewLayer *)self];
+    }
+    return self;
+}
+
+static void (*origPreviewSetSession)(id, SEL, AVCaptureSession *) = NULL;
+static void qyPreviewSetSession(id self, SEL _cmd, AVCaptureSession *session) {
+    origPreviewSetSession(self, _cmd, session);
+    if ([self isKindOfClass:[AVCaptureVideoPreviewLayer class]]) {
+        [[QYController shared] registerPreviewLayer:(AVCaptureVideoPreviewLayer *)self];
+    }
+}
+
+static void QYSwizzle(Class cls, SEL sel, IMP newImp, void **origOut) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
+        QYLog(@"swizzle: method %@ not found on %@", NSStringFromSelector(sel), NSStringFromClass(cls));
+        return;
+    }
+    if (origOut) *origOut = (void *)method_getImplementation(m);
+    method_setImplementation(m, newImp);
+}
+
+__attribute__((constructor)) static void QYPluginInit(void) {
+    @autoreleasepool {
+        QYLog(@"plugin loaded pid=%d bundle=%@", getpid(), NSBundle.mainBundle.bundleIdentifier);
+        [QYConfig shared];
+        QYSwizzle([AVCaptureVideoDataOutput class],
+                  @selector(setSampleBufferDelegate:queue:),
+                  (IMP)qySetVideoDelegate,
+                  (void **)&origSetVideoDelegate);
+        QYSwizzle([AVCaptureAudioDataOutput class],
+                  @selector(setSampleBufferDelegate:queue:),
+                  (IMP)qySetAudioDelegate,
+                  (void **)&origSetAudioDelegate);
+        QYSwizzle([AVCaptureVideoPreviewLayer class],
+                  @selector(initWithSession:),
+                  (IMP)qyPreviewInitWithSession,
+                  (void **)&origPreviewInitWithSession);
+        QYSwizzle([AVCaptureVideoPreviewLayer class],
+                  @selector(setSession:),
+                  (IMP)qyPreviewSetSession,
+                  (void **)&origPreviewSetSession);
+        [[QYController shared] start];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[QYOverlayController shared] show];
+        });
+    }
+}

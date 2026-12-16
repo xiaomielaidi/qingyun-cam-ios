@@ -1,0 +1,901 @@
+#import "QYMediaPipeline.h"
+#import <CoreImage/CoreImage.h>
+#import <QuartzCore/QuartzCore.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <Accelerate/Accelerate.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <netinet/tcp.h>
+#import <arpa/inet.h>
+#import <unistd.h>
+#import <errno.h>
+#import <libkern/OSAtomic.h>
+#include <string.h>
+#include <stdlib.h>
+
+#pragma mark - Helpers
+
+static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_t height) {
+    return (__bridge CFStringRef)[NSString stringWithFormat:@"%u_%zu_%zu", format, width, height];
+}
+
+#pragma mark - QYMediaPipeline
+
+@interface QYMediaPipeline () {
+    NSLock *_lock;
+    CVPixelBufferRef _latestVideo;
+    CFAbsoluteTime _lastVideoTime;
+    NSUInteger _videoFrameCounter;
+
+    NSMutableData *_audioBuffer;
+    double _audioRemainder;
+    CFAbsoluteTime _lastAudioTime;
+    NSUInteger _audioBytesReceived;
+
+    NSMutableDictionary *_poolCache;
+    CIContext *_ciContext;
+    CGColorSpaceRef _rgbColorSpace;
+}
+@end
+
+@implementation QYMediaPipeline
+
++ (instancetype)shared {
+    static QYMediaPipeline *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[QYMediaPipeline alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = [[NSLock alloc] init];
+        _audioBuffer = [NSMutableData data];
+        _poolCache = [NSMutableDictionary dictionary];
+        _ciContext = [CIContext contextWithOptions:nil];
+        _rgbColorSpace = CGColorSpaceCreateDeviceRGB();
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_latestVideo) CVPixelBufferRelease(_latestVideo);
+    if (_rgbColorSpace) CGColorSpaceRelease(_rgbColorSpace);
+}
+
+- (void)setLatestVideoPixelBuffer:(CVPixelBufferRef)pixelBuffer {
+    if (!pixelBuffer) return;
+    CVPixelBufferRetain(pixelBuffer);
+    [_lock lock];
+    if (_latestVideo) CVPixelBufferRelease(_latestVideo);
+    _latestVideo = pixelBuffer;
+    _lastVideoTime = CFAbsoluteTimeGetCurrent();
+    _videoFrameCounter++;
+    [_lock unlock];
+}
+
+- (void)resetVideo {
+    [_lock lock];
+    if (_latestVideo) { CVPixelBufferRelease(_latestVideo); _latestVideo = NULL; }
+    _lastVideoTime = 0;
+    [_lock unlock];
+}
+
+- (BOOL)videoReady {
+    [_lock lock];
+    BOOL ready = (_latestVideo != NULL) && (CFAbsoluteTimeGetCurrent() - _lastVideoTime < 3.0);
+    [_lock unlock];
+    return ready;
+}
+
+- (NSString *)videoInfoString {
+    [_lock lock];
+    size_t w = _latestVideo ? CVPixelBufferGetWidth(_latestVideo) : 0;
+    size_t h = _latestVideo ? CVPixelBufferGetHeight(_latestVideo) : 0;
+    double age = _lastVideoTime > 0 ? CFAbsoluteTimeGetCurrent() - _lastVideoTime : -1;
+    NSUInteger frames = _videoFrameCounter;
+    [_lock unlock];
+    if (w == 0) return @"无画面";
+    return [NSString stringWithFormat:@"%zux%zu 共%lu帧 (%.1fs前)", w, h, (unsigned long)frames, age];
+}
+
+- (void)appendAudioPCM:(NSData *)pcm {
+    if (pcm.length == 0) return;
+    [_lock lock];
+    [_audioBuffer appendData:pcm];
+    _lastAudioTime = CFAbsoluteTimeGetCurrent();
+    _audioBytesReceived += pcm.length;
+    // Keep at most ~2 seconds of 48k mono s16le to avoid unbounded growth.
+    if (_audioBuffer.length > 192000 * 2) {
+        NSUInteger drop = _audioBuffer.length - 96000 * 2;
+        [_audioBuffer replaceBytesInRange:NSMakeRange(0, drop) withBytes:NULL length:0];
+    }
+    [_lock unlock];
+}
+
+- (void)resetAudio {
+    [_lock lock];
+    [_audioBuffer setLength:0];
+    _audioRemainder = 0;
+    _lastAudioTime = 0;
+    _audioBytesReceived = 0;
+    [_lock unlock];
+}
+
+- (BOOL)audioReady {
+    [_lock lock];
+    BOOL ready = (_audioBuffer.length > 0) && (CFAbsoluteTimeGetCurrent() - _lastAudioTime < 3.0);
+    [_lock unlock];
+    return ready;
+}
+
+- (NSString *)audioInfoString {
+    [_lock lock];
+    NSUInteger bytes = _audioBytesReceived;
+    double age = _lastAudioTime > 0 ? CFAbsoluteTimeGetCurrent() - _lastAudioTime : -1;
+    NSUInteger buffered = _audioBuffer.length;
+    [_lock unlock];
+    if (bytes == 0) return @"无声音";
+    return [NSString stringWithFormat:@"PCM %lu 字节 缓存%lu (%.1fs前)", (unsigned long)bytes, (unsigned long)buffered, age];
+}
+
+- (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED {
+    [_lock lock];
+    CVPixelBufferRef pb = NULL;
+    if (_latestVideo && (CFAbsoluteTimeGetCurrent() - _lastVideoTime < 3.0)) {
+        pb = CVPixelBufferRetain(_latestVideo);
+    }
+    [_lock unlock];
+    return pb;
+}
+
+- (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED {
+    if (width == 0 || height == 0) return NULL;
+    NSString *key = [NSString stringWithFormat:@"%u_%zu_%zu", format, width, height];
+    NSDictionary *attrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey : @(format),
+        (id)kCVPixelBufferWidthKey : @(width),
+        (id)kCVPixelBufferHeightKey : @(height),
+        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    };
+    CVPixelBufferPoolRef pool = NULL;
+    [_lock lock];
+    NSValue *cached = _poolCache[key];
+    if (cached) {
+        pool = (CVPixelBufferPoolRef)[cached pointerValue];
+        if (pool) CVPixelBufferPoolRetain(pool);
+    }
+    if (pool == NULL) {
+        CVPixelBufferPoolRef newPool = NULL;
+        CVReturn cr = CVPixelBufferPoolCreate(kCFAllocatorDefault,
+            (__bridge CFDictionaryRef)@{(id)kCVPixelBufferPoolMinimumBufferCountKey : @3},
+            (__bridge CFDictionaryRef)attrs, &newPool);
+        if (cr == kCVReturnSuccess && newPool) {
+            pool = newPool;
+            _poolCache[key] = [NSValue valueWithPointer:newPool];
+            // pool lifetime is tied to _poolCache; do not release here.
+        }
+    }
+    [_lock unlock];
+
+    CVPixelBufferRef pb = NULL;
+    if (pool) {
+        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
+        CVPixelBufferPoolRelease(pool);
+    } else {
+        CVPixelBufferCreate(kCFAllocatorDefault, width, height, format,
+                            (__bridge CFDictionaryRef)attrs, &pb);
+    }
+    return pb;
+}
+
+- (CMSampleBufferRef)newVideoSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED {
+    if (!original) return NULL;
+    CVPixelBufferRef src = [self copyLatestVideoBuffer];
+    if (!src) return NULL;
+
+    CVImageBufferRef origImage = CMSampleBufferGetImageBuffer(original);
+    if (!origImage) { CVPixelBufferRelease(src); return NULL; }
+
+    size_t dstWidth = CVPixelBufferGetWidth(origImage);
+    size_t dstHeight = CVPixelBufferGetHeight(origImage);
+    uint32_t dstFormat = CVPixelBufferGetPixelFormatType(origImage);
+    size_t srcWidth = CVPixelBufferGetWidth(src);
+    size_t srcHeight = CVPixelBufferGetHeight(src);
+    if (dstWidth == 0 || dstHeight == 0 || srcWidth == 0 || srcHeight == 0) {
+        CVPixelBufferRelease(src);
+        return NULL;
+    }
+
+    CVPixelBufferRef dst = [self copyPixelBufferForFormat:dstFormat width:dstWidth height:dstHeight];
+    if (!dst) { CVPixelBufferRelease(src); return NULL; }
+
+    @try {
+        CIImage *ci = [CIImage imageWithCVPixelBuffer:src options:@{kCIImageColorSpace : [NSNull null]}];
+        double scale = MAX((double)dstWidth / (double)srcWidth, (double)dstHeight / (double)srcHeight);
+        double tx = ((double)dstWidth - (double)srcWidth * scale) * 0.5;
+        double ty = ((double)dstHeight - (double)srcHeight * scale) * 0.5;
+        CGAffineTransform transform = CGAffineTransformMakeTranslation(tx, ty);
+        transform = CGAffineTransformScale(transform, scale, scale);
+        ci = [ci imageByApplyingTransform:transform];
+        CGRect bounds = CGRectMake(0, 0, dstWidth, dstHeight);
+        BOOL isRGB = (dstFormat == kCVPixelFormatType_32BGRA ||
+                      dstFormat == kCVPixelFormatType_32ARGB ||
+                      dstFormat == kCVPixelFormatType_32RGBA);
+        CGColorSpaceRef cs = isRGB ? _rgbColorSpace : NULL;
+        [_ciContext render:ci toCVPixelBuffer:dst bounds:bounds colorSpace:cs];
+    } @catch (NSException *e) {
+        QYLog(@"video convert exception: %@", e);
+        CVPixelBufferRelease(dst);
+        CVPixelBufferRelease(src);
+        return NULL;
+    }
+    CVPixelBufferRelease(src);
+
+    CMVideoFormatDescriptionRef fmtDesc = NULL;
+    OSStatus st = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, dst, &fmtDesc);
+    if (st != noErr || !fmtDesc) {
+        CVPixelBufferRelease(dst);
+        return NULL;
+    }
+
+    CMSampleTimingInfo timing;
+    memset(&timing, 0, sizeof(timing));
+    timing.duration = CMSampleBufferGetDuration(original);
+    if (CMTIME_IS_INVALID(timing.duration) || CMTIME_IS_INDEFINITE(timing.duration) ||
+        CMTIME_COMPARE_INLINE(timing.duration, <=, kCMTimeZero)) {
+        timing.duration = CMTimeMake(1, 30);
+    }
+    timing.presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(original);
+    if (CMTIME_IS_INVALID(timing.presentationTimeStamp)) {
+        timing.presentationTimeStamp = CMTimeMakeWithSeconds(CACurrentMediaTime(), 600);
+    }
+    timing.decodeTimeStamp = kCMTimeInvalid;
+
+    CMSampleBufferRef outBuffer = NULL;
+    st = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, dst, fmtDesc, &timing, &outBuffer);
+    CFRelease(fmtDesc);
+    CVPixelBufferRelease(dst);
+    if (st != noErr) return NULL;
+    return outBuffer;
+}
+
+- (CMSampleBufferRef)newDisplaySampleBufferFromLatestVideo CF_RETURNS_RETAINED {
+    CVPixelBufferRef pb = [self copyLatestVideoBuffer];
+    if (!pb) return NULL;
+    CMVideoFormatDescriptionRef fmtDesc = NULL;
+    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fmtDesc) != noErr || !fmtDesc) {
+        CVPixelBufferRelease(pb);
+        return NULL;
+    }
+    CMSampleTimingInfo timing;
+    timing.duration = CMTimeMake(1, 30);
+    timing.presentationTimeStamp = CMTimeMakeWithSeconds(CACurrentMediaTime(), 600);
+    timing.decodeTimeStamp = kCMTimeInvalid;
+    CMSampleBufferRef sbuf = NULL;
+    OSStatus st = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb, fmtDesc, &timing, &sbuf);
+    CFRelease(fmtDesc);
+    CVPixelBufferRelease(pb);
+    if (st != noErr || !sbuf) return NULL;
+    CMSetAttachment(sbuf, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue, kCMAttachmentMode_ShouldNotPropagate);
+    return sbuf;
+}
+
+- (CMSampleBufferRef)newAudioSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED {
+    if (!original) return NULL;
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(original);
+    if (!fmt || CFGetTypeID(fmt) != CMAudioFormatDescriptionGetTypeID()) return NULL;
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription((CMAudioFormatDescriptionRef)fmt);
+    if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM) return NULL;
+
+    size_t numSamples = CMSampleBufferGetNumSamples(original);
+    if (numSamples == 0 || numSamples > 8192) return NULL;
+
+    double destRate = asbd->mSampleRate > 0 ? asbd->mSampleRate : 44100.0;
+    if (destRate < 8000.0 || destRate > 96000.0) return NULL;
+
+    UInt32 channels = asbd->mChannelsPerFrame;
+    if (channels == 0 || channels > 2) return NULL;
+
+    BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    UInt32 bits = asbd->mBitsPerChannel;
+    BOOL isBigEndian = (asbd->mFormatFlags & kAudioFormatFlagIsBigEndian) != 0;
+    if (isFloat) {
+        if (bits != 32) return NULL;
+    } else {
+        if (bits != 16) return NULL;
+    }
+    if (isBigEndian) return NULL; // practically not used by iOS capture pipelines
+
+    double step = (double)QY_SOURCE_SAMPLE_RATE / destRate;
+    double oldRemainder;
+    NSUInteger popFrames;
+    NSMutableData *sourceChunk = [[NSMutableData alloc] init];
+
+    [_lock lock];
+    oldRemainder = _audioRemainder;
+    double total = oldRemainder + (double)numSamples * step;
+    popFrames = (NSUInteger)floor(total);
+    _audioRemainder = total - (double)popFrames;
+
+    NSUInteger wantBytes = (popFrames + 1) * sizeof(int16_t);
+    [sourceChunk setLength:wantBytes];
+    memset(sourceChunk.mutableBytes, 0, wantBytes);
+    if (_audioBuffer.length > 0) {
+        NSUInteger copyBytes = MIN(_audioBuffer.length, wantBytes);
+        memcpy(sourceChunk.mutableBytes, _audioBuffer.bytes, copyBytes);
+        NSUInteger consumeBytes = MIN(_audioBuffer.length, popFrames * sizeof(int16_t));
+        if (consumeBytes > 0) {
+            [_audioBuffer replaceBytesInRange:NSMakeRange(0, consumeBytes) withBytes:NULL length:0];
+        }
+    }
+    [_lock unlock];
+
+    UInt32 bytesPerFrame = (isFloat ? 4 : 2) * channels;
+    NSUInteger outBytes = numSamples * bytesPerFrame;
+    NSMutableData *outData = [NSMutableData dataWithLength:outBytes];
+    if (!outData) return NULL;
+    uint8_t *outPtr = outData.mutableBytes;
+    const int16_t *srcPtr = (const int16_t *)sourceChunk.bytes;
+    NSUInteger srcCount = sourceChunk.length / sizeof(int16_t);
+    if (srcCount == 0) return NULL;
+
+    for (NSUInteger i = 0; i < numSamples; i++) {
+        double pos = oldRemainder + (double)i * step;
+        NSUInteger idx = (NSUInteger)floor(pos);
+        double frac = pos - (double)idx;
+        double a = (idx < srcCount) ? (double)srcPtr[idx] : 0.0;
+        double b = (idx + 1 < srcCount) ? (double)srcPtr[idx + 1] : a;
+        double s = (a + (b - a) * frac) / 32768.0;
+        if (s > 1.0) s = 1.0;
+        if (s < -1.0) s = -1.0;
+        for (UInt32 ch = 0; ch < channels; ch++) {
+            if (isFloat) {
+                float *dstF = (float *)outPtr;
+                dstF[i * channels + ch] = (float)s;
+            } else {
+                int16_t *dstI = (int16_t *)outPtr;
+                long v = lrint(s * 32767.0);
+                if (v > 32767) v = 32767;
+                if (v < -32768) v = -32768;
+                dstI[i * channels + ch] = (int16_t)v;
+            }
+        }
+    }
+
+    CMBlockBufferRef block = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, outBytes, kCFAllocatorDefault,
+                                                      NULL, 0, outBytes, 0, &block);
+    if (st != noErr || !block) return NULL;
+    st = CMBlockBufferReplaceDataBytes(outData.bytes, block, 0, outBytes);
+    if (st != noErr) { CFRelease(block); return NULL; }
+
+    CMSampleTimingInfo timing;
+    memset(&timing, 0, sizeof(timing));
+    timing.duration = CMSampleBufferGetDuration(original);
+    if (CMTIME_IS_INVALID(timing.duration) || CMTIME_IS_INDEFINITE(timing.duration) ||
+        CMTIME_COMPARE_INLINE(timing.duration, <=, kCMTimeZero)) {
+        timing.duration = CMTimeMake((int64_t)numSamples, (int32_t)destRate);
+    }
+    timing.presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(original);
+    if (CMTIME_IS_INVALID(timing.presentationTimeStamp)) {
+        timing.presentationTimeStamp = CMTimeMakeWithSeconds(CACurrentMediaTime(), 600);
+    }
+    timing.decodeTimeStamp = kCMTimeInvalid;
+
+    size_t sampleSize = bytesPerFrame;
+    CMSampleBufferRef outBuffer = NULL;
+    st = CMSampleBufferCreateReady(kCFAllocatorDefault, block, fmt, numSamples, 1, &timing, 1, &sampleSize, &outBuffer);
+    CFRelease(block);
+    if (st != noErr) return NULL;
+    return outBuffer;
+}
+
+@end
+
+#pragma mark - QYHLSVideoSource
+
+@interface QYHLSVideoSource () {
+    NSURL *_url;
+    AVPlayer *_player;
+    AVPlayerItem *_item;
+    AVPlayerItemVideoOutput *_output;
+    CADisplayLink *_displayLink;
+    BOOL _running;
+    NSUInteger _generation;
+    CFAbsoluteTime _lastPlayAttempt;
+    BOOL _restartScheduled;
+}
+@end
+
+@implementation QYHLSVideoSource
+
+- (instancetype)initWithURL:(NSURL *)url {
+    self = [super init];
+    if (self) _url = url;
+    return self;
+}
+
+- (void)start {
+    if (_running) return;
+    _running = YES;
+    _generation++;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self setupPlayer];
+        if (!_displayLink) {
+            _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
+            _displayLink.preferredFramesPerSecond = 30;
+            [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }
+    });
+}
+
+- (void)setupPlayer {
+    _restartScheduled = NO;
+    [self teardownPlayer];
+    if (!_running || !_url) return;
+    NSDictionary *assetOpts = @{ AVURLAssetPreferPreciseDurationAndTimingKey : @NO };
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:_url options:assetOpts];
+    _item = [AVPlayerItem playerItemWithAsset:asset];
+    _item.preferredForwardBufferDuration = 1.0;
+    NSDictionary *pbAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    };
+    _output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:pbAttrs];
+    [_item addOutput:_output];
+    _player = [AVPlayer playerWithPlayerItem:_item];
+    _player.automaticallyWaitsToMinimizeStalling = NO;
+    _player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+    _lastPlayAttempt = 0;
+    [_player play];
+    if (_onStatus) _onStatus([NSString stringWithFormat:@"局域网 HLS 连接中 %@", _url.absoluteString]);
+    QYLog(@"HLS start %@", _url);
+}
+
+- (void)teardownPlayer {
+    if (_output && _item) { [_item removeOutput:_output]; }
+    [_player pause];
+    _player = nil;
+    _item = nil;
+    _output = nil;
+}
+
+- (void)onTick:(CADisplayLink *)link {
+    if (!_running) return;
+    if (!_item || !_player || !_output) return;
+
+    if (_item.status == AVPlayerItemStatusFailed) {
+        if (!_restartScheduled) {
+            if (_onStatus) _onStatus(@"HLS 连接失败，2秒后重连");
+            [self scheduleRestart];
+        }
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_item.status == AVPlayerItemStatusReadyToPlay && _player.rate == 0 && now - _lastPlayAttempt > 1.0) {
+        _lastPlayAttempt = now;
+        [_player play];
+    }
+    CFTimeInterval hostTime = CACurrentMediaTime();
+    CMTime itemTime = [_output itemTimeForHostTime:hostTime];
+    if (!CMTIME_IS_VALID(itemTime)) return;
+    if ([_output hasNewPixelBufferForItemTime:itemTime]) {
+        CMTime displayTime = kCMTimeZero;
+        CVPixelBufferRef pb = [_output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:&displayTime];
+        if (pb) {
+            if (_onPixelBuffer) _onPixelBuffer(pb);
+            CVPixelBufferRelease(pb);
+        }
+    }
+}
+
+- (void)scheduleRestart {
+    if (!_running || _restartScheduled) return;
+    _restartScheduled = YES;
+    NSUInteger gen = _generation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!_running || gen != self->_generation) { return; }
+        _restartScheduled = NO;
+        [self setupPlayer];
+    });
+}
+
+- (void)stop {
+    if (!_running && !_player) return;
+    _running = NO;
+    _generation++;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (_displayLink) {
+            [_displayLink invalidate];
+            _displayLink = nil;
+        }
+        [self teardownPlayer];
+    });
+}
+
+- (void)dealloc {
+    [_displayLink invalidate];
+    [self teardownPlayer];
+}
+
+@end
+
+#pragma mark - QYHttpAudioSource
+
+@interface QYHttpAudioSource () <NSURLSessionDataDelegate> {
+    NSURL *_url;
+    NSURLSession *_session;
+    NSURLSessionDataTask *_task;
+    BOOL _running;
+    NSUInteger _generation;
+    BOOL _gotResponse;
+    BOOL _reconnectScheduled;
+}
+@end
+
+@implementation QYHttpAudioSource
+
+- (instancetype)initWithURL:(NSURL *)url {
+    self = [super init];
+    if (self) _url = url;
+    return self;
+}
+
+- (void)beginRequest {
+    [_task cancel];
+    [_session invalidateAndCancel];
+    _task = nil;
+    _session = nil;
+    _gotResponse = NO;
+    if (_onStatus) _onStatus([NSString stringWithFormat:@"局域网 PCM 连接中 %@", _url.absoluteString]);
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 10;
+    cfg.timeoutIntervalForResource = 3600;
+    NSOperationQueue *q = [[NSOperationQueue alloc] init];
+    q.maxConcurrentOperationCount = 1;
+    _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:q];
+    _task = [_session dataTaskWithURL:_url];
+    [_task resume];
+    QYLog(@"HTTP PCM start %@", _url);
+}
+
+- (void)start {
+    if (_running) return;
+    _running = YES;
+    _generation++;
+    _reconnectScheduled = NO;
+    [self beginRequest];
+}
+
+- (void)stop {
+    _running = NO;
+    _generation++;
+    [_task cancel];
+    [_session invalidateAndCancel];
+    _task = nil;
+    _session = nil;
+}
+
+- (void)scheduleReconnect {
+    if (!_running || _reconnectScheduled) return;
+    _reconnectScheduled = YES;
+    NSUInteger gen = _generation;
+    if (_onStatus) _onStatus(@"PCM 连接断开，2秒后重连");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
+        if (!_running || gen != _generation) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self->_running || gen != self->_generation) return;
+            self->_reconnectScheduled = NO;
+            [self beginRequest];
+        });
+    });
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+        NSInteger code = [(NSHTTPURLResponse *)response statusCode];
+        if (code != 200) {
+            completionHandler(NSURLSessionResponseCancel);
+            [self scheduleReconnect];
+            return;
+        }
+    }
+    _gotResponse = YES;
+    if (_onStatus) _onStatus(@"已连接电脑声音 PCM");
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
+    if (!_running) return;
+    if (_onData) _onData(data);
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if (!_running) return;
+    if (error) QYLog(@"PCM error: %@", error.localizedDescription);
+    [self scheduleReconnect];
+}
+
+@end
+
+#pragma mark - QYH264Decoder
+
+static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
+                                             void *sourceFrameRefCon,
+                                             OSStatus status,
+                                             VTDecodeInfoFlags infoFlags,
+                                             CVImageBufferRef imageBuffer,
+                                             CMTime presentationTimeStamp,
+                                             CMTime presentationDuration) {
+    if (status != noErr || !imageBuffer) return;
+    QYH264Decoder *decoder = (__bridge QYH264Decoder *)decompressionOutputRefCon;
+    if (decoder.onPixelBuffer) {
+        decoder.onPixelBuffer(imageBuffer);
+    }
+}
+
+@interface QYH264Decoder () {
+    NSRecursiveLock *_lock;
+    CMVideoFormatDescriptionRef _formatDesc;
+    VTDecompressionSessionRef _session;
+    NSData *_sps;
+    NSData *_pps;
+}
+@end
+
+@implementation QYH264Decoder
+
+- (instancetype)init {
+    self = [super init];
+    if (self) _lock = [[NSRecursiveLock alloc] init];
+    return self;
+}
+
+- (void)dealloc {
+    [self reset];
+}
+
+- (void)reset {
+    [_lock lock];
+    if (_session) {
+        VTDecompressionSessionInvalidate(_session);
+        CFRelease(_session);
+        _session = NULL;
+    }
+    if (_formatDesc) {
+        CFRelease(_formatDesc);
+        _formatDesc = NULL;
+    }
+    _sps = nil;
+    _pps = nil;
+    [_lock unlock];
+}
+
+- (void)setSPS:(NSData *)sps pps:(NSData *)pps {
+    if (sps.length < 4 || pps.length < 2) return;
+    [_lock lock];
+    if (_sps && _pps && [_sps isEqualToData:sps] && [_pps isEqualToData:pps]) {
+        [_lock unlock];
+        return;
+    }
+    if (_session) {
+        VTDecompressionSessionInvalidate(_session);
+        CFRelease(_session);
+        _session = NULL;
+    }
+    if (_formatDesc) {
+        CFRelease(_formatDesc);
+        _formatDesc = NULL;
+    }
+    _sps = [sps copy];
+    _pps = [pps copy];
+
+    const uint8_t *paramPtrs[2] = { (const uint8_t *)sps.bytes, (const uint8_t *)pps.bytes };
+    size_t paramSizes[2] = { sps.length, pps.length };
+    OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2, paramPtrs, paramSizes, 4, &_formatDesc);
+    if (st != noErr || !_formatDesc) {
+        QYLog(@"H264 format desc failed: %d", (int)st);
+        _formatDesc = NULL;
+        [_lock unlock];
+        return;
+    }
+    NSDictionary *destAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    };
+    NSDictionary *spec = @{
+        (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES,
+    };
+    VTDecompressionOutputCallbackRecord cb;
+    cb.decompressionOutputCallback = QYVTDecompressionOutputCallback;
+    cb.decompressionOutputRefCon = (__bridge void *)self;
+    st = VTDecompressionSessionCreate(kCFAllocatorDefault, _formatDesc, (__bridge CFDictionaryRef)spec,
+                                      (__bridge CFDictionaryRef)destAttrs, &cb, &_session);
+    if (st != noErr || !_session) {
+        QYLog(@"VTDecompressionSessionCreate failed: %d", (int)st);
+        _session = NULL;
+    } else {
+        VTSessionSetProperty(_session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    }
+    [_lock unlock];
+}
+
+- (void)decodeAVCCPayload:(NSData *)payload {
+    if (payload.length == 0) return;
+    [_lock lock];
+    if (!_session || !_formatDesc) { [_lock unlock]; return; }
+    VTDecompressionSessionRef session = (VTDecompressionSessionRef)CFRetain(_session);
+    CMVideoFormatDescriptionRef fmt = (CMVideoFormatDescriptionRef)CFRetain(_formatDesc);
+    [_lock unlock];
+
+    CMBlockBufferRef block = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, payload.length, kCFAllocatorDefault,
+                                                      NULL, 0, payload.length, 0, &block);
+    CMSampleBufferRef sampleBuffer = NULL;
+    if (st == noErr && block) {
+        CMBlockBufferReplaceDataBytes(payload.bytes, block, 0, payload.length);
+        st = CMSampleBufferCreateReady(kCFAllocatorDefault, block, fmt, 1, 0, NULL, 0, NULL, &sampleBuffer);
+        if (st == noErr && sampleBuffer) {
+            VTDecodeInfoFlags flagsOut = 0;
+            st = VTDecompressionSessionDecodeFrame(session, sampleBuffer, 0, NULL, &flagsOut);
+            if (st != noErr) QYLog(@"VT decode failed: %d", (int)st);
+            CFRelease(sampleBuffer);
+        }
+        CFRelease(block);
+    }
+    CFRelease(session);
+    CFRelease(fmt);
+}
+
+@end
+
+#pragma mark - QYTCPServer
+
+@interface QYTCPServer () {
+    int _listenFd;
+    BOOL _running;
+    NSLock *_fdLock;
+}
+@end
+
+@implementation QYTCPServer
+
+- (instancetype)initWithPort:(int)port {
+    self = [super init];
+    if (self) {
+        _port = port;
+        _listenFd = -1;
+        _fdLock = [[NSLock alloc] init];
+    }
+    return self;
+}
+
+- (void)start {
+    if (_running) return;
+    _running = YES;
+    [NSThread detachNewThreadSelector:@selector(acceptLoop) toTarget:self withObject:nil];
+}
+
+- (void)stop {
+    _running = NO;
+    [_fdLock lock];
+    if (_listenFd >= 0) {
+        shutdown(_listenFd, SHUT_RDWR);
+        close(_listenFd);
+        _listenFd = -1;
+    }
+    [_fdLock unlock];
+}
+
+- (void)acceptLoop {
+    @autoreleasepool {
+        int listenFd = -1;
+        while (_running && listenFd < 0) {
+            listenFd = socket(AF_INET, SOCK_STREAM, 0);
+            if (listenFd < 0) {
+                [NSThread sleepForTimeInterval:1.0];
+                continue;
+            }
+            int yes = 1;
+            setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr.sin_port = htons((uint16_t)_port);
+            if (bind(listenFd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+                listen(listenFd, 8) != 0) {
+                QYLog(@"USB listen failed on %d: %s", _port, strerror(errno));
+                close(listenFd);
+                listenFd = -1;
+                [NSThread sleepForTimeInterval:1.0];
+                continue;
+            }
+            [_fdLock lock];
+            _listenFd = listenFd;
+            [_fdLock unlock];
+            QYLog(@"USB listener ready on port %d", _port);
+            if (_onConnectionState) _onConnectionState(NO, @"");
+        }
+        if (listenFd < 0) return;
+
+        while (_running) {
+            struct sockaddr_in peer;
+            socklen_t peerLen = sizeof(peer);
+            int client = accept(listenFd, (struct sockaddr *)&peer, &peerLen);
+            if (client < 0) {
+                if (errno == EINTR) continue;
+                if (!_running) break;
+                usleep(50 * 1000);
+                continue;
+            }
+            int nodelay = 1;
+            setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            struct timeval tv;
+            tv.tv_sec = 1;
+            tv.tv_usec = 0;
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            [NSThread detachNewThreadSelector:@selector(clientThread:) toTarget:self withObject:@(client)];
+        }
+        [_fdLock lock];
+        if (_listenFd >= 0) { close(_listenFd); _listenFd = -1; }
+        [_fdLock unlock];
+    }
+}
+
+- (void)clientThread:(NSNumber *)fdNumber {
+    @autoreleasepool {
+        int fd = [fdNumber intValue];
+        NSMutableData *buffer = [NSMutableData data];
+        uint8_t temp[8192];
+        NSString *peer = [NSString stringWithFormat:@"port %d", _port];
+        if (_onConnectionState) _onConnectionState(YES, peer);
+        while (_running) {
+            ssize_t n = recv(fd, temp, sizeof(temp), 0);
+            if (n > 0) {
+                [buffer appendBytes:temp length:(NSUInteger)n];
+                BOOL closeConn = NO;
+                while (buffer.length >= QY_WIRE_HEADER_SIZE) {
+                    const uint8_t *hdr = (const uint8_t *)buffer.bytes;
+                    if (memcmp(hdr, "BLM1", 4) != 0) {
+                        QYLog(@"USB bad magic on port %d", _port);
+                        closeConn = YES;
+                        break;
+                    }
+                    uint8_t type = hdr[5];
+                    uint8_t flags = hdr[6];
+                    uint32_t length = QYReadBE32(hdr + 8);
+                    uint64_t timestamp = QYReadBE64(hdr + 12);
+                    if (length > QY_WIRE_MAX_PAYLOAD) {
+                        QYLog(@"USB payload too large %u on port %d", length, _port);
+                        closeConn = YES;
+                        break;
+                    }
+                    NSUInteger fullLen = QY_WIRE_HEADER_SIZE + length;
+                    if (buffer.length < fullLen) break;
+                    NSData *payload = [buffer subdataWithRange:NSMakeRange(QY_WIRE_HEADER_SIZE, length)];
+                    if (_onPacket) _onPacket(type, flags, timestamp, payload);
+                    [buffer replaceBytesInRange:NSMakeRange(0, fullLen) withBytes:NULL length:0];
+                }
+                if (closeConn) break;
+            } else if (n == 0) {
+                break;
+            } else {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if (!_running) break;
+                    continue;
+                }
+                if (errno == EINTR) continue;
+                break;
+            }
+        }
+        close(fd);
+        if (_onConnectionState) _onConnectionState(NO, peer);
+    }
+}
+
+@end

@@ -1,0 +1,9 @@
+Package: com.qingyun.camplugin
+Name: QingyunCam
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: 箐云/播了么 推流助手 iOS 虚拟摄像头插件（LAN HLS + PCM / USB BLM1 协议）
+Maintainer: local
+Author: local
+Section: Tweaks
+Depends: firmware (>= 14.0), mobilesubstrate

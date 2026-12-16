@@ -1,0 +1,25 @@
+name: build-dylib
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode / SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+      - name: Build QingyunCam.dylib
+        run: |
+          chmod +x scripts/build-dylib.sh
+          bash scripts/build-dylib.sh
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: QingyunCam-dylib
+          path: build/QingyunCam.dylib
+          if-no-files-found: error

@@ -1,0 +1,78 @@
+#ifndef QYMediaPipeline_h
+#define QYMediaPipeline_h
+
+#import "QYCommon.h"
+
+// ---------------------------------------------------------------------------
+// Pipeline: owns the latest remote video frame and PCM ring buffer, and builds
+// replacement CMSampleBuffers that match the original camera/microphone buffers.
+// ---------------------------------------------------------------------------
+@interface QYMediaPipeline : NSObject
+
++ (instancetype)shared;
+
+- (void)setLatestVideoPixelBuffer:(CVPixelBufferRef)pixelBuffer;
+- (void)resetVideo;
+- (BOOL)videoReady;
+- (NSString *)videoInfoString;
+
+- (void)appendAudioPCM:(NSData *)pcm;
+- (void)resetAudio;
+- (BOOL)audioReady;
+- (NSString *)audioInfoString;
+
+// Return +1 retained replacement sample buffer, or NULL to keep original.
+- (CMSampleBufferRef)newVideoSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED;
+- (CMSampleBufferRef)newAudioSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED;
+
+// Frame for the floating preview overlay (AVSampleBufferDisplayLayer).
+- (CMSampleBufferRef)newDisplaySampleBufferFromLatestVideo CF_RETURNS_RETAINED;
+
+@end
+
+// ---------------------------------------------------------------------------
+// LAN video source: pulls HLS from the PC MediaMTX server and extracts frames.
+// ---------------------------------------------------------------------------
+@interface QYHLSVideoSource : NSObject
+@property (nonatomic, copy) void (^onPixelBuffer)(CVPixelBufferRef pixelBuffer);
+@property (nonatomic, copy) void (^onStatus)(NSString *status);
+- (instancetype)initWithURL:(NSURL *)url;
+- (void)start;
+- (void)stop;
+@end
+
+// ---------------------------------------------------------------------------
+// LAN audio source: streams raw pcm_s16le 48k mono from the PC audio service.
+// ---------------------------------------------------------------------------
+@interface QYHttpAudioSource : NSObject
+@property (nonatomic, copy) void (^onData)(NSData *data);
+@property (nonatomic, copy) void (^onStatus)(NSString *status);
+- (instancetype)initWithURL:(NSURL *)url;
+- (void)start;
+- (void)stop;
+@end
+
+// ---------------------------------------------------------------------------
+// H.264 decoder used for USB direct mode (AVCC NALUs + SPS/PPS config packet).
+// ---------------------------------------------------------------------------
+@interface QYH264Decoder : NSObject
+@property (nonatomic, copy) void (^onPixelBuffer)(CVPixelBufferRef pixelBuffer);
+- (void)setSPS:(NSData *)sps pps:(NSData *)pps;
+- (void)decodeAVCCPayload:(NSData *)payload;
+- (void)reset;
+@end
+
+// ---------------------------------------------------------------------------
+// TCP listener for USB direct mode (usbmux connects to device ports 29100/29101)
+// and parses the "BLM1" packet framing.
+// ---------------------------------------------------------------------------
+@interface QYTCPServer : NSObject
+@property (nonatomic, assign, readonly) int port;
+@property (nonatomic, copy) void (^onPacket)(uint8_t type, uint8_t flags, uint64_t timestampMs, NSData *payload);
+@property (nonatomic, copy) void (^onConnectionState)(BOOL connected, NSString *peer);
+- (instancetype)initWithPort:(int)port;
+- (void)start;
+- (void)stop;
+@end
+
+#endif /* QYMediaPipeline_h */
