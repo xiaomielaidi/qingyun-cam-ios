@@ -2,6 +2,7 @@
 #import "QYMediaPipeline.h"
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UIKit/UIKit.h>
 
 static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 

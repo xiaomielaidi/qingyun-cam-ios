@@ -291,7 +291,7 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
 - (CMSampleBufferRef)newAudioSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED {
     if (!original) return NULL;
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(original);
-    if (!fmt || CFGetTypeID(fmt) != CMAudioFormatDescriptionGetTypeID()) return NULL;
+    if (!fmt) return NULL;
     const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription((CMAudioFormatDescriptionRef)fmt);
     if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM) return NULL;
 
