@@ -42,6 +42,17 @@
 @end
 
 // ---------------------------------------------------------------------------
+// Local video source: loop-play a video selected from Photos / Files.
+// ---------------------------------------------------------------------------
+@interface QYLocalVideoSource : NSObject
+@property (nonatomic, copy) void (^onPixelBuffer)(CVPixelBufferRef pixelBuffer);
+@property (nonatomic, copy) void (^onStatus)(NSString *status);
+- (instancetype)initWithURL:(NSURL *)url;
+- (void)start;
+- (void)stop;
+@end
+
+// ---------------------------------------------------------------------------
 // LAN audio source: streams raw pcm_s16le 48k mono from the PC audio service.
 // ---------------------------------------------------------------------------
 @interface QYHttpAudioSource : NSObject

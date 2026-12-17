@@ -28,6 +28,8 @@ FRAMEWORKS=(
     -framework CoreFoundation
     -framework QuartzCore
     -framework Accelerate
+    -framework PhotosUI
+    -framework UniformTypeIdentifiers
 )
 
 announce_errors() {

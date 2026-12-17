@@ -8,6 +8,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 
 @interface QYController () {
     QYHLSVideoSource *_hlsSource;
+    QYLocalVideoSource *_localSource;
     QYHttpAudioSource *_httpAudioSource;
     QYTCPServer *_videoServer;
     QYTCPServer *_audioServer;
@@ -16,12 +17,15 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     CADisplayLink *_previewLink;
     BOOL _started;
     NSString *_lanKey;
+    NSString *_localKey;
     NSString *_usbKey;
     BOOL _usbVideoConnected;
     BOOL _usbAudioConnected;
     NSString *_lanVideoStatus;
     NSString *_lanAudioStatus;
+    NSString *_localStatus;
     NSString *_usbStatus;
+    BOOL _usbFPSOptimized;
 }
 - (void)startUSBServers;
 - (void)stopUSBServers;
@@ -29,6 +33,8 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 - (void)updateUSBListeners;
 - (void)updateSources;
 - (void)stopLANSources;
+- (void)stopLocalSource;
+- (void)optimizeUSBCameraFrameRate;
 - (void)handleVideoChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload;
 - (void)handleAudioChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload;
 - (void)handleDecodedVideo:(CVPixelBufferRef)pixelBuffer;
@@ -52,9 +58,11 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
         _previewLayers = [NSHashTable weakObjectsHashTable];
         _decoder = [[QYH264Decoder alloc] init];
         _lanKey = @"";
+        _localKey = @"";
         _usbKey = @"";
         _lanVideoStatus = @"未启动";
         _lanAudioStatus = @"未启动";
+        _localStatus = @"未选择本地视频";
         _usbStatus = @"USB 监听未启动";
         __weak typeof(self) weakSelf = self;
         _decoder.onPixelBuffer = ^(CVPixelBufferRef pixelBuffer) {
@@ -63,6 +71,14 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(configDidChange:)
                                                      name:QYConfigChangedNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(appDidEnterBackground:)
+                                                     name:UIApplicationDidEnterBackgroundNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(appWillEnterForeground:)
+                                                     name:UIApplicationWillEnterForegroundNotification
                                                    object:nil];
     }
     return self;
@@ -197,7 +213,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 
 - (BOOL)usbTransportActive {
     QYConfig *cfg = [QYConfig shared];
-    return ![cfg.transport isEqualToString:@"lan"];
+    return [cfg.transport isEqualToString:@"usb"] || [cfg.transport isEqualToString:@"auto"];
 }
 
 - (void)handleVideoChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload {
@@ -214,11 +230,19 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
         NSData *pps = [payload subdataWithRange:NSMakeRange(4 + spsLen, ppsLen)];
         QYLog(@"USB config SPS=%u bytes, PPS=%u bytes", (unsigned)spsLen, (unsigned)ppsLen);
         [_decoder setSPS:sps pps:pps];
+        if (!self->_usbFPSOptimized) {
+            self->_usbFPSOptimized = YES;
+            dispatch_async(dispatch_get_main_queue(), ^{ [self optimizeUSBCameraFrameRate]; });
+        }
         if (cfg.autoEnableUSB && !cfg.enabled) {
             dispatch_async(dispatch_get_main_queue(), ^{ [self setEnabled:YES]; });
         }
     } else if (type == QY_PKT_VIDEO) {
         if (payload.length == 0) return;
+        if (!self->_usbFPSOptimized) {
+            self->_usbFPSOptimized = YES;
+            dispatch_async(dispatch_get_main_queue(), ^{ [self optimizeUSBCameraFrameRate]; });
+        }
         [_decoder decodeAVCCPayload:payload];
     } else if (type == QY_PKT_HEARTBEAT) {
         // heartbeat, keep alive
@@ -261,49 +285,79 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 
 - (void)updateSources {
     QYConfig *cfg = [QYConfig shared];
-    BOOL wantLAN = cfg.enabled && ![cfg.transport isEqualToString:@"usb"];
+    BOOL isLANMode = [cfg.transport isEqualToString:@"lan"] || [cfg.transport isEqualToString:@"auto"];
+    BOOL isLocalMode = [cfg.transport isEqualToString:@"local"];
+    BOOL wantLAN = cfg.enabled && isLANMode;
     NSURL *hlsURL = [cfg hlsURL];
     NSURL *audioURL = [cfg httpAudioURL];
     NSString *key = [NSString stringWithFormat:@"%d|%@|%@", wantLAN, hlsURL.absoluteString ?: @"", audioURL.absoluteString ?: @""];
-    if ([key isEqualToString:_lanKey]) return;
-
-    BOOL wasLAN = (_hlsSource != nil || _httpAudioSource != nil);
-    _lanKey = key;
-
-    if (!wantLAN) {
-        if (wasLAN) [self stopLANSources];
-        return;
+    if (![key isEqualToString:_lanKey]) {
+        _lanKey = key;
+        BOOL wasLAN = (_hlsSource != nil || _httpAudioSource != nil);
+        if (!wantLAN) {
+            if (wasLAN) [self stopLANSources];
+        } else if (!hlsURL || !audioURL) {
+            _lanVideoStatus = @"未填写电脑 IP";
+            _lanAudioStatus = @"未填写电脑 IP";
+        } else {
+            if (wasLAN) [self stopLANSources];
+            __weak typeof(self) weakSelf = self;
+            _hlsSource = [[QYHLSVideoSource alloc] initWithURL:hlsURL];
+            _hlsSource.onPixelBuffer = ^(CVPixelBufferRef pixelBuffer) {
+                if (weakSelf) [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
+            };
+            _hlsSource.onStatus = ^(NSString *status) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    QYController *strongSelf = weakSelf;
+                    if (strongSelf) strongSelf->_lanVideoStatus = status ?: @"";
+                });
+            };
+            _httpAudioSource = [[QYHttpAudioSource alloc] initWithURL:audioURL];
+            _httpAudioSource.onData = ^(NSData *data) {
+                [[QYMediaPipeline shared] appendAudioPCM:data];
+            };
+            _httpAudioSource.onStatus = ^(NSString *status) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    QYController *strongSelf = weakSelf;
+                    if (strongSelf) strongSelf->_lanAudioStatus = status ?: @"";
+                });
+            };
+            [_hlsSource start];
+            [_httpAudioSource start];
+        }
     }
-    if (!hlsURL || !audioURL) {
-        _lanVideoStatus = @"未填写电脑 IP";
-        _lanAudioStatus = @"未填写电脑 IP";
-        return;
-    }
-    if (wasLAN) [self stopLANSources];
 
-    __weak typeof(self) weakSelf = self;
-    _hlsSource = [[QYHLSVideoSource alloc] initWithURL:hlsURL];
-    _hlsSource.onPixelBuffer = ^(CVPixelBufferRef pixelBuffer) {
-        if (weakSelf) [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
-    };
-    _hlsSource.onStatus = ^(NSString *status) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            QYController *strongSelf = weakSelf;
-            if (strongSelf) strongSelf->_lanVideoStatus = status ?: @"";
-        });
-    };
-    _httpAudioSource = [[QYHttpAudioSource alloc] initWithURL:audioURL];
-    _httpAudioSource.onData = ^(NSData *data) {
-        [[QYMediaPipeline shared] appendAudioPCM:data];
-    };
-    _httpAudioSource.onStatus = ^(NSString *status) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            QYController *strongSelf = weakSelf;
-            if (strongSelf) strongSelf->_lanAudioStatus = status ?: @"";
-        });
-    };
-    [_hlsSource start];
-    [_httpAudioSource start];
+    BOOL wantLocal = cfg.enabled && isLocalMode && cfg.localVideoPath.length > 0;
+    NSString *localKey = [NSString stringWithFormat:@"%d|%@", wantLocal, cfg.localVideoPath ?: @""];
+    if (![localKey isEqualToString:_localKey]) {
+        _localKey = localKey;
+        [self stopLocalSource];
+        if (!wantLocal) {
+            _localStatus = isLocalMode ? (cfg.localVideoPath.length ? @"本地视频未启用" : @"未选择本地视频") : @"本地视频未启用";
+        } else {
+            _localStatus = @"本地视频启动中";
+            __weak typeof(self) weakSelf = self;
+            _localSource = [[QYLocalVideoSource alloc] initWithURL:[NSURL fileURLWithPath:cfg.localVideoPath]];
+            _localSource.onPixelBuffer = ^(CVPixelBufferRef pixelBuffer) {
+                if (weakSelf) [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
+            };
+            _localSource.onStatus = ^(NSString *status) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    QYController *strongSelf = weakSelf;
+                    if (strongSelf) strongSelf->_localStatus = status ?: @"";
+                });
+            };
+            [_localSource start];
+        }
+    }
+    (void)isLANMode;
+}
+
+- (void)stopLocalSource {
+    if (_localSource) {
+        [_localSource stop];
+        _localSource = nil;
+    }
 }
 
 #pragma mark - Hook entry points
@@ -322,6 +376,43 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     QYMediaPipeline *pipeline = [QYMediaPipeline shared];
     if (![pipeline audioReady]) return NULL;
     return [pipeline newAudioSampleBufferForOriginal:original];
+}
+
+
+- (void)optimizeUSBCameraFrameRate {
+    AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (!device) return;
+    BOOL supports30 = NO;
+    for (AVFrameRateRange *range in device.activeFormat.videoSupportedFrameRateRanges) {
+        if (range.maxFrameRate >= 30.0) { supports30 = YES; break; }
+    }
+    if (!supports30) return;
+    NSError *error = nil;
+    if ([device lockForConfiguration:&error]) {
+        CMTime fps = CMTimeMake(1, 30);
+        device.activeVideoMinFrameDuration = fps;
+        device.activeVideoMaxFrameDuration = fps;
+        [device unlockForConfiguration];
+        QYLog(@"USB frame rate set to 30fps on %@", device.localizedName);
+    } else if (error) {
+        QYLog(@"USB frame rate config failed: %@", error.localizedDescription);
+    }
+}
+
+- (void)appDidEnterBackground:(NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self stopUSBServers];
+        self->_usbKey = @"__background__";
+        self->_usbStatus = @"后台释放 USB 端口";
+    });
+}
+
+- (void)appWillEnterForeground:(NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_usbKey = @"";
+        [self updateUSBListeners];
+        [self updateSources];
+    });
 }
 
 #pragma mark - Preview overlay
@@ -399,7 +490,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     QYMediaPipeline *pipeline = [QYMediaPipeline shared];
     NSString *state = cfg.enabled ? @"已开启" : @"未开启";
     return [NSString stringWithFormat:
-            @"开关: %@  麦克风: %@\n传输模式: %@\n电脑: %@\n视频: %@\n音频: %@\nLAN视频: %@\nLAN音频: %@\nUSB: %@",
+            @"开关: %@  麦克风: %@\n模式: %@\n电脑: %@\n视频: %@\n音频: %@\nLAN: %@ / %@\n本地: %@\nUSB: %@",
             state,
             cfg.micEnabled ? @"替换" : @"原声",
             [cfg transportDisplayName],
@@ -408,6 +499,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
             [pipeline audioInfoString],
             _lanVideoStatus ?: @"-",
             _lanAudioStatus ?: @"-",
+            _localStatus ?: @"-",
             _usbStatus ?: @"-"];
 }
 

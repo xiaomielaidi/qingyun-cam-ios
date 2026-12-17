@@ -1,4 +1,5 @@
 #import "QYMediaPipeline.h"
+#import "QYConfig.h"
 #import <CoreImage/CoreImage.h>
 #import <QuartzCore/QuartzCore.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -198,6 +199,14 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
 
 - (CMSampleBufferRef)newVideoSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED {
     if (!original) return NULL;
+    QYConfig *cfg = [QYConfig shared];
+    if (cfg.periodicCamera) {
+        NSInteger interval = MAX((NSInteger)5, cfg.periodicInterval);
+        NSInteger duration = MAX((NSInteger)1, MIN(interval - 1, cfg.periodicDuration));
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        double phase = fmod(now, (double)interval);
+        if (phase < (double)duration) return NULL; // pass through the real camera periodically
+    }
     CVPixelBufferRef src = [self copyLatestVideoBuffer];
     if (!src) return NULL;
 
@@ -219,12 +228,35 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
 
     @try {
         CIImage *ci = [CIImage imageWithCVPixelBuffer:src options:@{kCIImageColorSpace : [NSNull null]}];
-        double scale = MAX((double)dstWidth / (double)srcWidth, (double)dstHeight / (double)srcHeight);
-        double tx = ((double)dstWidth - (double)srcWidth * scale) * 0.5;
-        double ty = ((double)dstHeight - (double)srcHeight * scale) * 0.5;
+        CGFloat workWidth = (CGFloat)srcWidth;
+        CGFloat workHeight = (CGFloat)srcHeight;
+        if (cfg.mirror) {
+            ci = [ci imageByApplyingTransform:CGAffineTransformMakeScale(-1.0, 1.0)];
+            ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(workWidth, 0.0)];
+        }
+        NSInteger rotation = ((cfg.rotation % 360) + 360) % 360;
+        if (rotation != 0) {
+            CGFloat radians = (CGFloat)rotation * (CGFloat)M_PI / 180.0f;
+            ci = [ci imageByApplyingTransform:CGAffineTransformMakeRotation(radians)];
+            CGRect ext = ci.extent;
+            ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
+            workWidth = ext.size.width;
+            workHeight = ext.size.height;
+        }
+        double scale = MAX((double)dstWidth / (double)workWidth, (double)dstHeight / (double)workHeight);
+        double tx = ((double)dstWidth - (double)workWidth * scale) * 0.5;
+        double ty = ((double)dstHeight - (double)workHeight * scale) * 0.5;
         CGAffineTransform transform = CGAffineTransformMakeTranslation(tx, ty);
         transform = CGAffineTransformScale(transform, scale, scale);
         ci = [ci imageByApplyingTransform:transform];
+        if (cfg.blendEnabled && origImage) {
+            double opacity = MAX(0.0, MIN(1.0, cfg.blendOpacity));
+            CIImage *origCI = [CIImage imageWithCVPixelBuffer:origImage options:@{kCIImageColorSpace : [NSNull null]}];
+            CIImage *layer = [ci imageByApplyingFilter:@"CIColorMatrix"
+                                   withInputParameters:@{@"inputAVector" : [CIVector vectorWithX:0 Y:0 Z:0 W:opacity]}];
+            ci = [layer imageByApplyingFilter:@"CISourceOverCompositing"
+                          withInputParameters:@{kCIInputBackgroundImageKey : origCI}];
+        }
         CGRect bounds = CGRectMake(0, 0, dstWidth, dstHeight);
         BOOL isRGB = (dstFormat == kCVPixelFormatType_32BGRA ||
                       dstFormat == kCVPixelFormatType_32ARGB ||
@@ -522,6 +554,127 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
             _displayLink = nil;
         }
         [self teardownPlayer];
+    });
+}
+
+- (void)dealloc {
+    [_displayLink invalidate];
+    [self teardownPlayer];
+}
+
+@end
+
+
+#pragma mark - QYLocalVideoSource
+
+@interface QYLocalVideoSource () {
+    NSURL *_url;
+    AVPlayer *_player;
+    AVPlayerItem *_item;
+    AVPlayerItemVideoOutput *_output;
+    CADisplayLink *_displayLink;
+    id _endObserver;
+    BOOL _running;
+    NSUInteger _generation;
+}
+- (void)setupPlayer;
+- (void)teardownPlayer;
+- (void)onTick:(CADisplayLink *)link;
+@end
+
+@implementation QYLocalVideoSource
+
+- (instancetype)initWithURL:(NSURL *)url {
+    self = [super init];
+    if (self) _url = url;
+    return self;
+}
+
+- (void)start {
+    if (_running) return;
+    _running = YES;
+    _generation++;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self setupPlayer];
+        if (!_displayLink) {
+            _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
+            _displayLink.preferredFramesPerSecond = 30;
+            [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }
+    });
+}
+
+- (void)setupPlayer {
+    [self teardownPlayer];
+    if (!_running || !_url) return;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:_url.path]) {
+        if (_onStatus) _onStatus(@"本地视频文件不存在");
+        return;
+    }
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:_url options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
+    _item = [AVPlayerItem playerItemWithAsset:asset];
+    NSDictionary *pbAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    };
+    _output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:pbAttrs];
+    [_item addOutput:_output];
+    _player = [AVPlayer playerWithPlayerItem:_item];
+    _player.muted = YES;
+    _player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+    __weak typeof(self) weakSelf = self;
+    _endObserver = [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                                                     object:_item
+                                                                      queue:[NSOperationQueue mainQueue]
+                                                                 usingBlock:^(NSNotification * _Nonnull note) {
+        QYLocalVideoSource *strongSelf = weakSelf;
+        if (strongSelf && strongSelf->_running) {
+            [strongSelf->_player seekToTime:kCMTimeZero];
+            [strongSelf->_player play];
+        }
+    }];
+    [_player play];
+    if (_onStatus) _onStatus([NSString stringWithFormat:@"本地视频播放中：%@", _url.lastPathComponent]);
+}
+
+- (void)teardownPlayer {
+    if (_endObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
+        _endObserver = nil;
+    }
+    if (_output && _item) { [_item removeOutput:_output]; }
+    [_player pause];
+    _player = nil;
+    _item = nil;
+    _output = nil;
+}
+
+- (void)onTick:(CADisplayLink *)link {
+    if (!_running || !_output || !_player) return;
+    CFTimeInterval hostTime = CACurrentMediaTime();
+    CMTime itemTime = [_output itemTimeForHostTime:hostTime];
+    if (!CMTIME_IS_VALID(itemTime)) return;
+    if ([_output hasNewPixelBufferForItemTime:itemTime]) {
+        CMTime displayTime = kCMTimeZero;
+        CVPixelBufferRef pb = [_output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:&displayTime];
+        if (pb) {
+            if (_onPixelBuffer) _onPixelBuffer(pb);
+            CVPixelBufferRelease(pb);
+        }
+    }
+}
+
+- (void)stop {
+    if (!_running && !_player) return;
+    _running = NO;
+    _generation++;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (_displayLink) {
+            [_displayLink invalidate];
+            _displayLink = nil;
+        }
+        [self teardownPlayer];
+        if (_onStatus) _onStatus(@"本地视频已停止");
     });
 }
 

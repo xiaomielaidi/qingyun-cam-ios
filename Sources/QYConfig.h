@@ -16,6 +16,14 @@ extern NSString *const QYConfigChangedNotification;
 @property (nonatomic, assign) NSInteger videoPort;   // USB video/control port
 @property (nonatomic, assign) NSInteger audioPort;   // USB audio port
 @property (nonatomic, assign) BOOL autoEnableUSB;    // auto enable when USB packets arrive
+@property (nonatomic, assign) BOOL mirror;           // horizontal mirror
+@property (nonatomic, assign) NSInteger rotation;    // 0 / 90 / 180 / 270
+@property (nonatomic, assign) BOOL blendEnabled;     // blend virtual frame with real camera
+@property (nonatomic, assign) double blendOpacity;   // 0..1 virtual opacity
+@property (nonatomic, assign) BOOL periodicCamera;   // periodically pass through real camera
+@property (nonatomic, assign) NSInteger periodicInterval; // seconds per cycle
+@property (nonatomic, assign) NSInteger periodicDuration; // seconds to show real camera
+@property (nonatomic, copy)   NSString *localVideoPath; // selected local video file
 
 + (instancetype)shared;
 

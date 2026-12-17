@@ -11,6 +11,14 @@ static NSString *const kQYKeyHttpAudioPort   = @"qy.httpAudioPort";
 static NSString *const kQYKeyVideoPort       = @"qy.videoPort";
 static NSString *const kQYKeyAudioPort       = @"qy.audioPort";
 static NSString *const kQYKeyAutoEnableUSB   = @"qy.autoEnableUSB";
+static NSString *const kQYKeyMirror          = @"qy.videoMirror";
+static NSString *const kQYKeyRotation        = @"qy.videoRotation";
+static NSString *const kQYKeyBlendEnabled    = @"qy.blendEnabled";
+static NSString *const kQYKeyBlendOpacity    = @"qy.blendOpacity";
+static NSString *const kQYKeyPeriodicCamera  = @"qy.periodicCamera";
+static NSString *const kQYKeyPeriodicInterval= @"qy.periodicInterval";
+static NSString *const kQYKeyPeriodicDuration= @"qy.periodicDuration";
+static NSString *const kQYKeyLocalVideoPath  = @"qy.localVideoPath";
 
 @implementation QYConfig
 
@@ -36,6 +44,14 @@ static NSString *const kQYKeyAutoEnableUSB   = @"qy.autoEnableUSB";
         kQYKeyVideoPort     : @(QY_DEFAULT_VIDEO_PORT),
         kQYKeyAudioPort     : @(QY_DEFAULT_AUDIO_PORT),
         kQYKeyAutoEnableUSB : @YES,
+        kQYKeyMirror        : @NO,
+        kQYKeyRotation      : @0,
+        kQYKeyBlendEnabled  : @NO,
+        kQYKeyBlendOpacity  : @0.5,
+        kQYKeyPeriodicCamera: @NO,
+        kQYKeyPeriodicInterval : @60,
+        kQYKeyPeriodicDuration : @5,
+        kQYKeyLocalVideoPath   : @"",
     }];
     _enabled       = [d boolForKey:kQYKeyEnabled];
     _micEnabled    = [d boolForKey:kQYKeyMicEnabled];
@@ -46,13 +62,29 @@ static NSString *const kQYKeyAutoEnableUSB   = @"qy.autoEnableUSB";
     _videoPort     = [d integerForKey:kQYKeyVideoPort];
     _audioPort     = [d integerForKey:kQYKeyAudioPort];
     _autoEnableUSB = [d boolForKey:kQYKeyAutoEnableUSB];
+    _mirror        = [d boolForKey:kQYKeyMirror];
+    _rotation      = [d integerForKey:kQYKeyRotation];
+    _blendEnabled  = [d boolForKey:kQYKeyBlendEnabled];
+    _blendOpacity  = [d doubleForKey:kQYKeyBlendOpacity];
+    _periodicCamera = [d boolForKey:kQYKeyPeriodicCamera];
+    _periodicInterval = [d integerForKey:kQYKeyPeriodicInterval];
+    _periodicDuration = [d integerForKey:kQYKeyPeriodicDuration];
+    _localVideoPath = [d stringForKey:kQYKeyLocalVideoPath] ?: @"";
     if (_hlsPort <= 0 || _hlsPort > 65535) _hlsPort = QY_DEFAULT_HLS_PORT;
     if (_httpAudioPort <= 0 || _httpAudioPort > 65535) _httpAudioPort = QY_DEFAULT_HTTP_AUDIO_PORT;
     if (_videoPort <= 0 || _videoPort > 65535) _videoPort = QY_DEFAULT_VIDEO_PORT;
     if (_audioPort <= 0 || _audioPort > 65535) _audioPort = QY_DEFAULT_AUDIO_PORT;
     if (_pcHost.length == 0) _pcHost = @"192.168.1.100";
+    if (_rotation % 90 != 0) _rotation = 0;
+    _rotation = ((_rotation % 360) + 360) % 360;
+    if (_periodicInterval < 5) _periodicInterval = 60;
+    if (_periodicDuration < 1) _periodicDuration = 5;
+    if (_periodicDuration >= _periodicInterval) _periodicDuration = MAX(1, _periodicInterval / 4);
+    if (_blendOpacity < 0.0) _blendOpacity = 0.0;
+    if (_blendOpacity > 1.0) _blendOpacity = 1.0;
     if (![_transport isEqualToString:@"lan"] &&
-        ![_transport isEqualToString:@"usb"]) {
+        ![_transport isEqualToString:@"usb"] &&
+        ![_transport isEqualToString:@"local"]) {
         _transport = @"auto";
     }
 }
@@ -68,6 +100,14 @@ static NSString *const kQYKeyAutoEnableUSB   = @"qy.autoEnableUSB";
     [d setInteger:_videoPort forKey:kQYKeyVideoPort];
     [d setInteger:_audioPort forKey:kQYKeyAudioPort];
     [d setBool:_autoEnableUSB forKey:kQYKeyAutoEnableUSB];
+    [d setBool:_mirror forKey:kQYKeyMirror];
+    [d setInteger:_rotation forKey:kQYKeyRotation];
+    [d setBool:_blendEnabled forKey:kQYKeyBlendEnabled];
+    [d setDouble:_blendOpacity forKey:kQYKeyBlendOpacity];
+    [d setBool:_periodicCamera forKey:kQYKeyPeriodicCamera];
+    [d setInteger:_periodicInterval forKey:kQYKeyPeriodicInterval];
+    [d setInteger:_periodicDuration forKey:kQYKeyPeriodicDuration];
+    [d setObject:_localVideoPath ?: @"" forKey:kQYKeyLocalVideoPath];
     [d synchronize];
     [[NSNotificationCenter defaultCenter] postNotificationName:QYConfigChangedNotification object:self];
 }
@@ -95,6 +135,7 @@ static NSString *const kQYKeyAutoEnableUSB   = @"qy.autoEnableUSB";
 - (NSString *)transportDisplayName {
     if ([self.transport isEqualToString:@"lan"]) return @"局域网";
     if ([self.transport isEqualToString:@"usb"]) return @"数据线直连";
+    if ([self.transport isEqualToString:@"local"]) return @"本地视频";
     return @"自动";
 }
 

@@ -2,6 +2,8 @@
 #import "QYConfig.h"
 #import "QYController.h"
 #import <UIKit/UIKit.h>
+#import <PhotosUI/PhotosUI.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 @interface QYOverlayWindow : UIWindow
 @end
@@ -20,7 +22,7 @@
 
 @end
 
-@interface QYOverlayRootViewController : UIViewController <UITextFieldDelegate>
+@interface QYOverlayRootViewController : UIViewController <UITextFieldDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic, strong) UIButton *floatButton;
 @property (nonatomic, strong) UIView *panel;
 @property (nonatomic, strong) UILabel *titleLabel;
@@ -32,6 +34,16 @@
 @property (nonatomic, strong) UIButton *applyButton;
 @property (nonatomic, strong) UIButton *closeButton;
 @property (nonatomic, strong) UILabel *hintLabel;
+@property (nonatomic, strong) UIButton *localVideoButton;
+@property (nonatomic, strong) UIButton *clearLocalVideoButton;
+@property (nonatomic, strong) UILabel *localVideoLabel;
+@property (nonatomic, strong) UIButton *rotationButton;
+@property (nonatomic, strong) UISwitch *mirrorSwitch;
+@property (nonatomic, strong) UISwitch *blendSwitch;
+@property (nonatomic, strong) UISlider *blendSlider;
+@property (nonatomic, strong) UILabel *blendValueLabel;
+@property (nonatomic, strong) UISwitch *periodicSwitch;
+@property (nonatomic, strong) UILabel *periodicHintLabel;
 @property (nonatomic, strong) NSTimer *statusTimer;
 @end
 
@@ -81,7 +93,7 @@
     self.statusLabel.text = @"正在初始化…";
     [self.panel addSubview:self.statusLabel];
 
-    self.transportControl = [[UISegmentedControl alloc] initWithItems:@[@"自动", @"局域网", @"USB"]];
+    self.transportControl = [[UISegmentedControl alloc] initWithItems:@[@"自动", @"局域网", @"USB", @"本地视频"]];
     self.transportControl.selectedSegmentIndex = 0;
     [self.transportControl addTarget:self action:@selector(onTransportChanged:) forControlEvents:UIControlEventValueChanged];
     [self.panel addSubview:self.transportControl];
@@ -123,6 +135,91 @@
     [self.micSwitch addTarget:self action:@selector(onMicSwitch:) forControlEvents:UIControlEventValueChanged];
     [self.panel addSubview:self.micSwitch];
 
+    self.localVideoButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.localVideoButton setTitle:@"选择本地视频" forState:UIControlStateNormal];
+    [self.localVideoButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.localVideoButton.titleLabel.font = [UIFont systemFontOfSize:12];
+    self.localVideoButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    self.localVideoButton.layer.cornerRadius = 7;
+    [self.localVideoButton addTarget:self action:@selector(onSelectLocalVideo:) forControlEvents:UIControlEventTouchUpInside];
+    [self.panel addSubview:self.localVideoButton];
+
+    self.clearLocalVideoButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.clearLocalVideoButton setTitle:@"清除" forState:UIControlStateNormal];
+    [self.clearLocalVideoButton setTitleColor:[UIColor colorWithWhite:0.85 alpha:1] forState:UIControlStateNormal];
+    self.clearLocalVideoButton.titleLabel.font = [UIFont systemFontOfSize:12];
+    self.clearLocalVideoButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+    self.clearLocalVideoButton.layer.cornerRadius = 7;
+    [self.clearLocalVideoButton addTarget:self action:@selector(onClearLocalVideo:) forControlEvents:UIControlEventTouchUpInside];
+    [self.panel addSubview:self.clearLocalVideoButton];
+
+    self.localVideoLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.localVideoLabel.textColor = [UIColor colorWithWhite:0.65 alpha:1];
+    self.localVideoLabel.font = [UIFont systemFontOfSize:10.5];
+    self.localVideoLabel.text = @"未选择本地视频";
+    [self.panel addSubview:self.localVideoLabel];
+
+    UILabel *mirrorLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    mirrorLabel.tag = 103;
+    mirrorLabel.text = @"镜像画面";
+    mirrorLabel.textColor = [UIColor whiteColor];
+    mirrorLabel.font = [UIFont systemFontOfSize:13];
+    [self.panel addSubview:mirrorLabel];
+
+    self.mirrorSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.mirrorSwitch addTarget:self action:@selector(onMirrorSwitch:) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.mirrorSwitch];
+
+    self.rotationButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.rotationButton setTitle:@"旋转 0°" forState:UIControlStateNormal];
+    [self.rotationButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.rotationButton.titleLabel.font = [UIFont systemFontOfSize:12];
+    self.rotationButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    self.rotationButton.layer.cornerRadius = 7;
+    [self.rotationButton addTarget:self action:@selector(onRotation:) forControlEvents:UIControlEventTouchUpInside];
+    [self.panel addSubview:self.rotationButton];
+
+    UILabel *blendLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    blendLabel.tag = 104;
+    blendLabel.text = @"画面融合";
+    blendLabel.textColor = [UIColor whiteColor];
+    blendLabel.font = [UIFont systemFontOfSize:13];
+    [self.panel addSubview:blendLabel];
+
+    self.blendSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.blendSwitch addTarget:self action:@selector(onBlendSwitch:) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.blendSwitch];
+
+    self.blendSlider = [[UISlider alloc] initWithFrame:CGRectZero];
+    self.blendSlider.minimumValue = 0.0;
+    self.blendSlider.maximumValue = 1.0;
+    self.blendSlider.value = 0.5;
+    [self.blendSlider addTarget:self action:@selector(onBlendSlider:) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.blendSlider];
+
+    self.blendValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.blendValueLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1];
+    self.blendValueLabel.font = [UIFont systemFontOfSize:11];
+    self.blendValueLabel.text = @"50%";
+    [self.panel addSubview:self.blendValueLabel];
+
+    UILabel *periodicLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    periodicLabel.tag = 105;
+    periodicLabel.text = @"定时真实镜头";
+    periodicLabel.textColor = [UIColor whiteColor];
+    periodicLabel.font = [UIFont systemFontOfSize:13];
+    [self.panel addSubview:periodicLabel];
+
+    self.periodicSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.periodicSwitch addTarget:self action:@selector(onPeriodicSwitch:) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.periodicSwitch];
+
+    self.periodicHintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.periodicHintLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1];
+    self.periodicHintLabel.font = [UIFont systemFontOfSize:10.5];
+    self.periodicHintLabel.text = @"每 60 秒切回真实镜头 5 秒（防判定）";
+    [self.panel addSubview:self.periodicHintLabel];
+
     self.hintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.hintLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1];
     self.hintLabel.font = [UIFont systemFontOfSize:10.5];
@@ -163,35 +260,61 @@
         self.floatButton.frame = CGRectMake(b.size.width - 58 - 10, 120, 58, 58);
     }
     CGFloat panelW = MIN(342.0, b.size.width - 24.0);
-    CGFloat panelH = MIN(452.0, b.size.height - 60.0);
+    CGFloat panelH = MIN(628.0, b.size.height - 32.0);
     self.panel.frame = CGRectMake((b.size.width - panelW) / 2.0, (b.size.height - panelH) / 2.0, panelW, panelH);
 
-    CGFloat x = 16, y = 14, w = panelW - 32;
-    self.titleLabel.frame = CGRectMake(x, y, w, 22); y += 28;
-    self.statusLabel.frame = CGRectMake(x, y, w, 112); y += 118;
-    self.transportControl.frame = CGRectMake(x, y, w, 32); y += 40;
-    self.hostField.frame = CGRectMake(x, y, w, 36); y += 44;
+    CGFloat x = 16, y = 12, w = panelW - 32;
+    self.titleLabel.frame = CGRectMake(x, y, w, 22); y += 27;
+    self.statusLabel.frame = CGRectMake(x, y, w, 92); y += 97;
+    self.transportControl.frame = CGRectMake(x, y, w, 32); y += 38;
+    self.hostField.frame = CGRectMake(x, y, w, 34); y += 39;
+    self.localVideoButton.frame = CGRectMake(x, y, 108, 30);
+    self.clearLocalVideoButton.frame = CGRectMake(x + 112, y, 48, 30);
+    self.localVideoLabel.frame = CGRectMake(x + 166, y, w - 166, 30); y += 36;
     UILabel *enableLabel = (UILabel *)[self.panel viewWithTag:101];
     UILabel *micLabel = (UILabel *)[self.panel viewWithTag:102];
+    UILabel *mirrorLabel = (UILabel *)[self.panel viewWithTag:103];
+    UILabel *blendLabel = (UILabel *)[self.panel viewWithTag:104];
+    UILabel *periodicLabel = (UILabel *)[self.panel viewWithTag:105];
     enableLabel.frame = CGRectMake(x, y, 140, 30);
-    self.enableSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 38;
+    self.enableSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 35;
     micLabel.frame = CGRectMake(x, y, 140, 30);
-    self.micSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 38;
-    self.hintLabel.frame = CGRectMake(x, y, w, 34); y += 38;
+    self.micSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 35;
+    mirrorLabel.frame = CGRectMake(x, y, 100, 30);
+    self.mirrorSwitch.frame = CGRectMake(x + 100, y - 1, 51, 31);
+    self.rotationButton.frame = CGRectMake(x + w - 96, y, 96, 30); y += 35;
+    blendLabel.frame = CGRectMake(x, y, 100, 30);
+    self.blendSwitch.frame = CGRectMake(x + 100, y - 1, 51, 31);
+    self.blendValueLabel.frame = CGRectMake(x + w - 40, y, 40, 30);
+    self.blendSlider.frame = CGRectMake(x + 158, y + 2, w - 158 - 44, 26); y += 35;
+    periodicLabel.frame = CGRectMake(x, y, 130, 30);
+    self.periodicSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
+    self.periodicHintLabel.frame = CGRectMake(x, y, w, 18); y += 24;
+    self.hintLabel.frame = CGRectMake(x, y, w, 30); y += 34;
     CGFloat bw = (w - 10) / 2.0;
-    self.applyButton.frame = CGRectMake(x, y, bw, 36);
-    self.closeButton.frame = CGRectMake(x + bw + 10, y, bw, 36);
+    self.applyButton.frame = CGRectMake(x, y, bw, 34);
+    self.closeButton.frame = CGRectMake(x + bw + 10, y, bw, 34);
 }
 
 - (void)syncUIFromConfig {
     QYConfig *cfg = [QYConfig shared];
     if ([cfg.transport isEqualToString:@"lan"]) self.transportControl.selectedSegmentIndex = 1;
     else if ([cfg.transport isEqualToString:@"usb"]) self.transportControl.selectedSegmentIndex = 2;
+    else if ([cfg.transport isEqualToString:@"local"]) self.transportControl.selectedSegmentIndex = 3;
     else self.transportControl.selectedSegmentIndex = 0;
     self.hostField.text = cfg.pcHost;
     self.enableSwitch.on = cfg.enabled;
     self.micSwitch.on = cfg.micEnabled;
-    self.hintLabel.text = [NSString stringWithFormat:@"LAN: %@:%ld (HLS) / %ld (PCM)\nUSB: 手机监听端口 %ld/%ld (PC 自动连)",
+    self.mirrorSwitch.on = cfg.mirror;
+    self.blendSwitch.on = cfg.blendEnabled;
+    self.blendSlider.value = (float)cfg.blendOpacity;
+    self.blendValueLabel.text = [NSString stringWithFormat:@"%.0f%%", cfg.blendOpacity * 100.0];
+    self.periodicSwitch.on = cfg.periodicCamera;
+    [self.rotationButton setTitle:[NSString stringWithFormat:@"旋转 %ld°", (long)cfg.rotation] forState:UIControlStateNormal];
+    self.localVideoLabel.text = cfg.localVideoPath.length ? cfg.localVideoPath.lastPathComponent : @"未选择本地视频";
+    self.periodicHintLabel.text = [NSString stringWithFormat:@"每 %ld 秒切回真实镜头 %ld 秒（防判定）",
+                                   (long)cfg.periodicInterval, (long)cfg.periodicDuration];
+    self.hintLabel.text = [NSString stringWithFormat:@"LAN: %@:%ld / %ld   USB 监听: %ld/%ld",
                            cfg.pcHost, (long)cfg.hlsPort, (long)cfg.httpAudioPort,
                            (long)cfg.videoPort, (long)cfg.audioPort];
     [self updateFloatButton];
@@ -211,6 +334,9 @@
     QYConfig *cfg = [QYConfig shared];
     if (self.enableSwitch.on != cfg.enabled) self.enableSwitch.on = cfg.enabled;
     if (self.micSwitch.on != cfg.micEnabled) self.micSwitch.on = cfg.micEnabled;
+    if (self.mirrorSwitch.on != cfg.mirror) self.mirrorSwitch.on = cfg.mirror;
+    if (self.blendSwitch.on != cfg.blendEnabled) self.blendSwitch.on = cfg.blendEnabled;
+    if (self.periodicSwitch.on != cfg.periodicCamera) self.periodicSwitch.on = cfg.periodicCamera;
 }
 
 #pragma mark - Actions
@@ -272,6 +398,7 @@
     switch (self.transportControl.selectedSegmentIndex) {
         case 1: cfg.transport = @"lan"; break;
         case 2: cfg.transport = @"usb"; break;
+        case 3: cfg.transport = @"local"; break;
         default: cfg.transport = @"auto"; break;
     }
     cfg.pcHost = host;
@@ -282,6 +409,103 @@
     [self syncUIFromConfig];
     self.hintLabel.text = @"已保存并重连";
     [self.hostField resignFirstResponder];
+}
+
+
+- (void)onMirrorSwitch:(UISwitch *)sw {
+    QYConfig *cfg = [QYConfig shared];
+    cfg.mirror = sw.on;
+    [cfg save];
+}
+
+- (void)onRotation:(UIButton *)sender {
+    QYConfig *cfg = [QYConfig shared];
+    NSInteger next = (cfg.rotation + 90) % 360;
+    cfg.rotation = next;
+    [cfg save];
+    [sender setTitle:[NSString stringWithFormat:@"旋转 %ld°", (long)next] forState:UIControlStateNormal];
+}
+
+- (void)onBlendSwitch:(UISwitch *)sw {
+    QYConfig *cfg = [QYConfig shared];
+    cfg.blendEnabled = sw.on;
+    [cfg save];
+}
+
+- (void)onBlendSlider:(UISlider *)slider {
+    QYConfig *cfg = [QYConfig shared];
+    cfg.blendOpacity = slider.value;
+    self.blendValueLabel.text = [NSString stringWithFormat:@"%.0f%%", slider.value * 100.0];
+    [cfg save];
+}
+
+- (void)onPeriodicSwitch:(UISwitch *)sw {
+    QYConfig *cfg = [QYConfig shared];
+    cfg.periodicCamera = sw.on;
+    [cfg save];
+}
+
+- (void)onSelectLocalVideo:(UIButton *)sender {
+    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+    config.filter = [PHPickerFilter videosFilter];
+    config.selectionLimit = 1;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    if (results.count == 0) return;
+    PHPickerResult *result = results.firstObject;
+    NSItemProvider *provider = result.itemProvider;
+    if (![provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) return;
+    self.localVideoLabel.text = @"正在导入…";
+    __weak typeof(self) weakSelf = self;
+    [provider loadFileRepresentationForTypeIdentifier:UTTypeMovie.identifier completionHandler:^(NSURL *url, NSError *error) {
+        if (!url || error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                QYOverlayRootViewController *strongSelf = weakSelf;
+                if (strongSelf) strongSelf.localVideoLabel.text = @"导入失败";
+            });
+            return;
+        }
+        NSArray *supportDirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+        NSString *supportDir = supportDirs.firstObject ?: NSTemporaryDirectory();
+        NSString *dir = [supportDir stringByAppendingPathComponent:@"QingyunCamLocal"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *ext = url.pathExtension.length ? url.pathExtension : @"mp4";
+        NSString *dest = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"local_video.%@", ext]];
+        [[NSFileManager defaultManager] removeItemAtPath:dest error:nil];
+        NSError *copyError = nil;
+        BOOL ok = [[NSFileManager defaultManager] copyItemAtURL:url toURL:[NSURL fileURLWithPath:dest] error:&copyError];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            QYOverlayRootViewController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (!ok) {
+                strongSelf.localVideoLabel.text = @"保存失败";
+                return;
+            }
+            QYConfig *cfg = [QYConfig shared];
+            cfg.localVideoPath = dest;
+            cfg.transport = @"local";
+            [cfg save];
+            [[QYController shared] applyConfigAndRestart];
+            [strongSelf syncUIFromConfig];
+        });
+    }];
+}
+
+- (void)onClearLocalVideo:(UIButton *)sender {
+    QYConfig *cfg = [QYConfig shared];
+    if (cfg.localVideoPath.length) {
+        [[NSFileManager defaultManager] removeItemAtPath:cfg.localVideoPath error:nil];
+    }
+    cfg.localVideoPath = @"";
+    if ([cfg.transport isEqualToString:@"local"]) cfg.transport = @"auto";
+    [cfg save];
+    [[QYController shared] applyConfigAndRestart];
+    [self syncUIFromConfig];
 }
 
 - (void)onClosePanel:(UIButton *)sender {
