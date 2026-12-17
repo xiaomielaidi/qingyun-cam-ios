@@ -24,6 +24,10 @@ extern NSString *const QYConfigChangedNotification;
 @property (nonatomic, assign) NSInteger periodicInterval; // seconds per cycle
 @property (nonatomic, assign) NSInteger periodicDuration; // seconds to show real camera
 @property (nonatomic, copy)   NSString *localVideoPath; // selected local video file
+@property (nonatomic, assign) NSInteger localDisplayMode; // 0=完整显示, 1=铺满画面
+@property (nonatomic, assign) BOOL localLoop;        // loop local video (default YES)
+@property (nonatomic, assign) NSInteger audioMode;   // 0=外放试听, 1=内录（预留）
+@property (nonatomic, assign) BOOL audioFollowVideo; // 声音跟随画面（预留）
 
 + (instancetype)shared;
 

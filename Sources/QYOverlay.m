@@ -22,6 +22,16 @@
 
 @end
 
+static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
+    if (seconds == 15) return @"15秒测试";
+    if (seconds < 60) return [NSString stringWithFormat:@"%ld秒", (long)seconds];
+    if (seconds < 3600) return [NSString stringWithFormat:@"%ld分钟", (long)(seconds / 60)];
+    NSInteger h = seconds / 3600;
+    NSInteger m = (seconds % 3600) / 60;
+    if (m == 0) return [NSString stringWithFormat:@"%ld小时", (long)h];
+    return [NSString stringWithFormat:@"%ld小时%ld分钟", (long)h, (long)m];
+}
+
 @interface QYOverlayRootViewController : UIViewController <UITextFieldDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic, strong) UIButton *floatButton;
 @property (nonatomic, strong) UIView *panel;
@@ -44,6 +54,11 @@
 @property (nonatomic, strong) UILabel *blendValueLabel;
 @property (nonatomic, strong) UISwitch *periodicSwitch;
 @property (nonatomic, strong) UILabel *periodicHintLabel;
+@property (nonatomic, strong) UIButton *periodicIntervalButton;
+@property (nonatomic, strong) UISegmentedControl *periodicDurationControl;
+@property (nonatomic, strong) UISegmentedControl *localDisplayControl;
+@property (nonatomic, strong) UISwitch *localLoopSwitch;
+@property (nonatomic, assign) BOOL bubbleRestored;
 @property (nonatomic, strong) NSTimer *statusTimer;
 @end
 
@@ -159,6 +174,21 @@
     self.localVideoLabel.text = @"未选择本地视频";
     [self.panel addSubview:self.localVideoLabel];
 
+    self.localDisplayControl = [[UISegmentedControl alloc] initWithItems:@[@"完整显示", @"铺满画面"]];
+    [self.localDisplayControl addTarget:self action:@selector(onLocalDisplayChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.localDisplayControl];
+
+    UILabel *localLoopLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    localLoopLabel.tag = 106;
+    localLoopLabel.text = @"循环播放";
+    localLoopLabel.textColor = [UIColor whiteColor];
+    localLoopLabel.font = [UIFont systemFontOfSize:12];
+    [self.panel addSubview:localLoopLabel];
+
+    self.localLoopSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
+    [self.localLoopSwitch addTarget:self action:@selector(onLocalLoopSwitch:) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.localLoopSwitch];
+
     UILabel *mirrorLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     mirrorLabel.tag = 103;
     mirrorLabel.text = @"镜像画面";
@@ -217,8 +247,21 @@
     self.periodicHintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.periodicHintLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1];
     self.periodicHintLabel.font = [UIFont systemFontOfSize:10.5];
-    self.periodicHintLabel.text = @"每 60 秒切回真实镜头 5 秒（防判定）";
+    self.periodicHintLabel.text = @"每隔2小时完整显示真实镜头2秒；OBS 断流时暂停。";
     [self.panel addSubview:self.periodicHintLabel];
+
+    self.periodicIntervalButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.periodicIntervalButton setTitle:@"2小时" forState:UIControlStateNormal];
+    [self.periodicIntervalButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.periodicIntervalButton.titleLabel.font = [UIFont systemFontOfSize:12];
+    self.periodicIntervalButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    self.periodicIntervalButton.layer.cornerRadius = 7;
+    [self.periodicIntervalButton addTarget:self action:@selector(onPeriodicInterval:) forControlEvents:UIControlEventTouchUpInside];
+    [self.panel addSubview:self.periodicIntervalButton];
+
+    self.periodicDurationControl = [[UISegmentedControl alloc] initWithItems:@[@"1秒", @"2秒", @"3秒"]];
+    [self.periodicDurationControl addTarget:self action:@selector(onPeriodicDuration:) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.periodicDurationControl];
 
     self.hintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.hintLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1];
@@ -258,6 +301,15 @@
     CGRect b = self.view.bounds;
     if (self.floatButton.frame.size.width == 0) {
         self.floatButton.frame = CGRectMake(b.size.width - 58 - 10, 120, 58, 58);
+        if (!self.bubbleRestored) {
+            self.bubbleRestored = YES;
+            NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+            if ([d objectForKey:@"CameraBridge.BubbleLeft"] && [d objectForKey:@"CameraBridge.BubbleY"]) {
+                CGFloat cx = [d doubleForKey:@"CameraBridge.BubbleLeft"];
+                CGFloat cy = [d doubleForKey:@"CameraBridge.BubbleY"];
+                if (cx > 0 && cy > 0) self.floatButton.center = CGPointMake(cx, cy);
+            }
+        }
     }
     CGFloat panelW = MIN(342.0, b.size.width - 24.0);
     CGFloat panelH = MIN(628.0, b.size.height - 32.0);
@@ -271,6 +323,10 @@
     self.localVideoButton.frame = CGRectMake(x, y, 108, 30);
     self.clearLocalVideoButton.frame = CGRectMake(x + 112, y, 48, 30);
     self.localVideoLabel.frame = CGRectMake(x + 166, y, w - 166, 30); y += 36;
+    self.localDisplayControl.frame = CGRectMake(x, y, 142, 30);
+    UILabel *localLoopLabel = (UILabel *)[self.panel viewWithTag:106];
+    localLoopLabel.frame = CGRectMake(x + 152, y, 90, 30);
+    self.localLoopSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 35;
     UILabel *enableLabel = (UILabel *)[self.panel viewWithTag:101];
     UILabel *micLabel = (UILabel *)[self.panel viewWithTag:102];
     UILabel *mirrorLabel = (UILabel *)[self.panel viewWithTag:103];
@@ -288,9 +344,11 @@
     self.blendValueLabel.frame = CGRectMake(x + w - 40, y, 40, 30);
     self.blendSlider.frame = CGRectMake(x + 158, y + 2, w - 158 - 44, 26); y += 35;
     periodicLabel.frame = CGRectMake(x, y, 130, 30);
-    self.periodicSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
-    self.periodicHintLabel.frame = CGRectMake(x, y, w, 18); y += 24;
-    self.hintLabel.frame = CGRectMake(x, y, w, 30); y += 34;
+    self.periodicSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 33;
+    self.periodicIntervalButton.frame = CGRectMake(x, y, 112, 30);
+    self.periodicDurationControl.frame = CGRectMake(x + 118, y, w - 118, 30); y += 34;
+    self.periodicHintLabel.frame = CGRectMake(x, y, w, 18); y += 23;
+    self.hintLabel.frame = CGRectMake(x, y, w, 30); y += 32;
     CGFloat bw = (w - 10) / 2.0;
     self.applyButton.frame = CGRectMake(x, y, bw, 34);
     self.closeButton.frame = CGRectMake(x + bw + 10, y, bw, 34);
@@ -312,8 +370,14 @@
     self.periodicSwitch.on = cfg.periodicCamera;
     [self.rotationButton setTitle:[NSString stringWithFormat:@"旋转 %ld°", (long)cfg.rotation] forState:UIControlStateNormal];
     self.localVideoLabel.text = cfg.localVideoPath.length ? cfg.localVideoPath.lastPathComponent : @"未选择本地视频";
-    self.periodicHintLabel.text = [NSString stringWithFormat:@"每 %ld 秒切回真实镜头 %ld 秒（防判定）",
-                                   (long)cfg.periodicInterval, (long)cfg.periodicDuration];
+    self.localDisplayControl.selectedSegmentIndex = (cfg.localDisplayMode == 1) ? 1 : 0;
+    self.localLoopSwitch.on = cfg.localLoop;
+    NSString *intervalText = QYFormatPeriodicInterval(cfg.periodicInterval);
+    [self.periodicIntervalButton setTitle:intervalText forState:UIControlStateNormal];
+    NSInteger durIdx = MAX(1, MIN(3, cfg.periodicDuration)) - 1;
+    self.periodicDurationControl.selectedSegmentIndex = durIdx;
+    self.periodicHintLabel.text = [NSString stringWithFormat:@"每隔%@完整显示真实镜头%ld秒；OBS 断流时暂停。",
+                                   intervalText, (long)cfg.periodicDuration];
     self.hintLabel.text = [NSString stringWithFormat:@"LAN: %@:%ld / %ld   USB 监听: %ld/%ld",
                            cfg.pcHost, (long)cfg.hlsPort, (long)cfg.httpAudioPort,
                            (long)cfg.videoPort, (long)cfg.audioPort];
@@ -337,6 +401,7 @@
     if (self.mirrorSwitch.on != cfg.mirror) self.mirrorSwitch.on = cfg.mirror;
     if (self.blendSwitch.on != cfg.blendEnabled) self.blendSwitch.on = cfg.blendEnabled;
     if (self.periodicSwitch.on != cfg.periodicCamera) self.periodicSwitch.on = cfg.periodicCamera;
+    if (self.localLoopSwitch.on != cfg.localLoop) self.localLoopSwitch.on = cfg.localLoop;
 }
 
 #pragma mark - Actions
@@ -359,6 +424,11 @@
     c.y = MAX(half + 24, MIN(b.size.height - half - 2, c.y));
     v.center = c;
     [pan setTranslation:CGPointZero inView:self.view];
+    if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        [d setDouble:c.x forKey:@"CameraBridge.BubbleLeft"];
+        [d setDouble:c.y forKey:@"CameraBridge.BubbleY"];
+    }
 }
 
 - (void)onLongPress:(UILongPressGestureRecognizer *)gr {
@@ -411,6 +481,43 @@
     [self.hostField resignFirstResponder];
 }
 
+
+- (void)onLocalDisplayChanged:(UISegmentedControl *)sc {
+    QYConfig *cfg = [QYConfig shared];
+    cfg.localDisplayMode = (sc.selectedSegmentIndex == 1) ? 1 : 0;
+    [cfg save];
+}
+
+- (void)onLocalLoopSwitch:(UISwitch *)sw {
+    QYConfig *cfg = [QYConfig shared];
+    cfg.localLoop = sw.on;
+    [cfg save];
+}
+
+- (void)onPeriodicInterval:(UIButton *)sender {
+    static const NSInteger presets[] = {15, 1800, 3600, 7200, 21600, 28800, 43200};
+    QYConfig *cfg = [QYConfig shared];
+    NSInteger next = presets[0];
+    for (int i = 0; i < 7; i++) {
+        if (presets[i] == cfg.periodicInterval) {
+            next = presets[(i + 1) % 7];
+            break;
+        }
+    }
+    if (next == cfg.periodicInterval) next = 7200;
+    cfg.periodicInterval = next;
+    if (cfg.periodicDuration >= next) cfg.periodicDuration = 1;
+    [cfg save];
+    [self syncUIFromConfig];
+}
+
+- (void)onPeriodicDuration:(UISegmentedControl *)sc {
+    QYConfig *cfg = [QYConfig shared];
+    cfg.periodicDuration = sc.selectedSegmentIndex + 1;
+    if (cfg.periodicDuration >= cfg.periodicInterval) cfg.periodicDuration = MAX(1, cfg.periodicInterval / 4);
+    [cfg save];
+    [self syncUIFromConfig];
+}
 
 - (void)onMirrorSwitch:(UISwitch *)sw {
     QYConfig *cfg = [QYConfig shared];

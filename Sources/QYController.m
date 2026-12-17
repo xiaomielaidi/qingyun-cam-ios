@@ -91,7 +91,12 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 - (void)start {
     if (_started) return;
     _started = YES;
-    QYLog(@"QYController start");
+    // 原插件安全策略：插件启动时画面替换和内录（麦克风替换）重置为关闭
+    QYConfig *cfg = [QYConfig shared];
+    cfg.enabled = NO;
+    cfg.micEnabled = NO;
+    [cfg save];
+    QYLog(@"QYController start (enabled/mic reset to off)");
     dispatch_async(dispatch_get_main_queue(), ^{
         [self setupPreviewLink];
         [self updateUSBListeners];
@@ -328,7 +333,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     }
 
     BOOL wantLocal = cfg.enabled && isLocalMode && cfg.localVideoPath.length > 0;
-    NSString *localKey = [NSString stringWithFormat:@"%d|%@", wantLocal, cfg.localVideoPath ?: @""];
+    NSString *localKey = [NSString stringWithFormat:@"%d|%@|%d", wantLocal, cfg.localVideoPath ?: @"", cfg.localLoop];
     if (![localKey isEqualToString:_localKey]) {
         _localKey = localKey;
         [self stopLocalSource];
@@ -338,6 +343,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
             _localStatus = @"本地视频启动中";
             __weak typeof(self) weakSelf = self;
             _localSource = [[QYLocalVideoSource alloc] initWithURL:[NSURL fileURLWithPath:cfg.localVideoPath]];
+            _localSource.loops = cfg.localLoop;
             _localSource.onPixelBuffer = ^(CVPixelBufferRef pixelBuffer) {
                 if (weakSelf) [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
             };

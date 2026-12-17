@@ -38,6 +38,9 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     NSMutableDictionary *_poolCache;
     CIContext *_ciContext;
     CGColorSpaceRef _rgbColorSpace;
+    NSTimeInterval _periodicEpoch;
+    NSInteger _lastPeriodicInterval;
+    BOOL _wasPeriodicEnabled;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
@@ -204,8 +207,18 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
         NSInteger interval = MAX((NSInteger)5, cfg.periodicInterval);
         NSInteger duration = MAX((NSInteger)1, MIN(interval - 1, cfg.periodicDuration));
         NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-        double phase = fmod(now, (double)interval);
-        if (phase < (double)duration) return NULL; // pass through the real camera periodically
+        if (!_wasPeriodicEnabled || interval != _lastPeriodicInterval) {
+            _periodicEpoch = now;
+            _lastPeriodicInterval = interval;
+            _wasPeriodicEnabled = YES;
+        }
+        double elapsed = MAX(0.0, now - _periodicEpoch);
+        double cycles = floor(elapsed / (double)interval);
+        double phase = elapsed - cycles * (double)interval;
+        // Original: 每隔 interval 显示 duration 秒真实镜头；首次先等待完整 interval
+        if (cycles >= 1.0 && phase < (double)duration) return NULL;
+    } else {
+        _wasPeriodicEnabled = NO;
     }
     CVPixelBufferRef src = [self copyLatestVideoBuffer];
     if (!src) return NULL;
@@ -243,12 +256,20 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
             workWidth = ext.size.width;
             workHeight = ext.size.height;
         }
-        double scale = MAX((double)dstWidth / (double)workWidth, (double)dstHeight / (double)workHeight);
+        BOOL fitMode = [cfg.transport isEqualToString:@"local"] && cfg.localDisplayMode == 0;
+        double scale = fitMode ? MIN((double)dstWidth / (double)workWidth, (double)dstHeight / (double)workHeight)
+                               : MAX((double)dstWidth / (double)workWidth, (double)dstHeight / (double)workHeight);
         double tx = ((double)dstWidth - (double)workWidth * scale) * 0.5;
         double ty = ((double)dstHeight - (double)workHeight * scale) * 0.5;
         CGAffineTransform transform = CGAffineTransformMakeTranslation(tx, ty);
         transform = CGAffineTransformScale(transform, scale, scale);
         ci = [ci imageByApplyingTransform:transform];
+        if (fitMode) {
+            CGRect fullBounds = CGRectMake(0, 0, dstWidth, dstHeight);
+            CIImage *black = [[CIImage imageWithColor:[CIColor colorWithRed:0.0 green:0.0 blue:0.0 alpha:1.0]] imageByCroppingToRect:fullBounds];
+            BOOL fitRGB = (dstFormat == kCVPixelFormatType_32BGRA || dstFormat == kCVPixelFormatType_32ARGB || dstFormat == kCVPixelFormatType_32RGBA);
+            [_ciContext render:black toCVPixelBuffer:dst bounds:fullBounds colorSpace:(fitRGB ? _rgbColorSpace : NULL)];
+        }
         if (cfg.blendEnabled && origImage) {
             double opacity = MAX(0.0, MIN(1.0, cfg.blendOpacity));
             CIImage *origCI = [CIImage imageWithCVPixelBuffer:origImage options:@{kCIImageColorSpace : [NSNull null]}];
@@ -586,7 +607,10 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
 
 - (instancetype)initWithURL:(NSURL *)url {
     self = [super init];
-    if (self) _url = url;
+    if (self) {
+        _url = url;
+        _loops = YES;
+    }
     return self;
 }
 
@@ -628,7 +652,7 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
                                                                       queue:[NSOperationQueue mainQueue]
                                                                  usingBlock:^(NSNotification * _Nonnull note) {
         QYLocalVideoSource *strongSelf = weakSelf;
-        if (strongSelf && strongSelf->_running) {
+        if (strongSelf && strongSelf->_running && strongSelf.loops) {
             [strongSelf->_player seekToTime:kCMTimeZero];
             [strongSelf->_player play];
         }

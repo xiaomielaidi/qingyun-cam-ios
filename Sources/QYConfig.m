@@ -19,6 +19,10 @@ static NSString *const kQYKeyPeriodicCamera  = @"qy.periodicCamera";
 static NSString *const kQYKeyPeriodicInterval= @"qy.periodicInterval";
 static NSString *const kQYKeyPeriodicDuration= @"qy.periodicDuration";
 static NSString *const kQYKeyLocalVideoPath  = @"qy.localVideoPath";
+static NSString *const kQYKeyLocalDisplayMode= @"qy.localDisplayMode";
+static NSString *const kQYKeyLocalLoop       = @"qy.localLoop";
+static NSString *const kQYKeyAudioMode       = @"qy.audioMode";
+static NSString *const kQYKeyAudioFollowVideo= @"qy.audioFollowVideo";
 
 @implementation QYConfig
 
@@ -36,7 +40,7 @@ static NSString *const kQYKeyLocalVideoPath  = @"qy.localVideoPath";
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d registerDefaults:@{
         kQYKeyEnabled       : @NO,
-        kQYKeyMicEnabled    : @YES,
+        kQYKeyMicEnabled    : @NO,
         kQYKeyTransport     : @"auto",
         kQYKeyPcHost        : @"192.168.1.100",
         kQYKeyHlsPort       : @(QY_DEFAULT_HLS_PORT),
@@ -49,9 +53,13 @@ static NSString *const kQYKeyLocalVideoPath  = @"qy.localVideoPath";
         kQYKeyBlendEnabled  : @NO,
         kQYKeyBlendOpacity  : @0.5,
         kQYKeyPeriodicCamera: @NO,
-        kQYKeyPeriodicInterval : @60,
-        kQYKeyPeriodicDuration : @5,
+        kQYKeyPeriodicInterval : @7200,
+        kQYKeyPeriodicDuration : @2,
         kQYKeyLocalVideoPath   : @"",
+        kQYKeyLocalDisplayMode : @0,
+        kQYKeyLocalLoop        : @YES,
+        kQYKeyAudioMode        : @0,
+        kQYKeyAudioFollowVideo : @YES,
     }];
     _enabled       = [d boolForKey:kQYKeyEnabled];
     _micEnabled    = [d boolForKey:kQYKeyMicEnabled];
@@ -70,6 +78,10 @@ static NSString *const kQYKeyLocalVideoPath  = @"qy.localVideoPath";
     _periodicInterval = [d integerForKey:kQYKeyPeriodicInterval];
     _periodicDuration = [d integerForKey:kQYKeyPeriodicDuration];
     _localVideoPath = [d stringForKey:kQYKeyLocalVideoPath] ?: @"";
+    _localDisplayMode = [d integerForKey:kQYKeyLocalDisplayMode];
+    _localLoop      = [d boolForKey:kQYKeyLocalLoop];
+    _audioMode      = [d integerForKey:kQYKeyAudioMode];
+    _audioFollowVideo = [d boolForKey:kQYKeyAudioFollowVideo];
     if (_hlsPort <= 0 || _hlsPort > 65535) _hlsPort = QY_DEFAULT_HLS_PORT;
     if (_httpAudioPort <= 0 || _httpAudioPort > 65535) _httpAudioPort = QY_DEFAULT_HTTP_AUDIO_PORT;
     if (_videoPort <= 0 || _videoPort > 65535) _videoPort = QY_DEFAULT_VIDEO_PORT;
@@ -77,8 +89,10 @@ static NSString *const kQYKeyLocalVideoPath  = @"qy.localVideoPath";
     if (_pcHost.length == 0) _pcHost = @"192.168.1.100";
     if (_rotation % 90 != 0) _rotation = 0;
     _rotation = ((_rotation % 360) + 360) % 360;
-    if (_periodicInterval < 5) _periodicInterval = 60;
-    if (_periodicDuration < 1) _periodicDuration = 5;
+    if (_localDisplayMode != 0 && _localDisplayMode != 1) _localDisplayMode = 0;
+    if (_audioMode != 0 && _audioMode != 1) _audioMode = 0;
+    if (_periodicInterval < 5) _periodicInterval = 7200;
+    if (_periodicDuration < 1) _periodicDuration = 2;
     if (_periodicDuration >= _periodicInterval) _periodicDuration = MAX(1, _periodicInterval / 4);
     if (_blendOpacity < 0.0) _blendOpacity = 0.0;
     if (_blendOpacity > 1.0) _blendOpacity = 1.0;
@@ -108,6 +122,10 @@ static NSString *const kQYKeyLocalVideoPath  = @"qy.localVideoPath";
     [d setInteger:_periodicInterval forKey:kQYKeyPeriodicInterval];
     [d setInteger:_periodicDuration forKey:kQYKeyPeriodicDuration];
     [d setObject:_localVideoPath ?: @"" forKey:kQYKeyLocalVideoPath];
+    [d setInteger:_localDisplayMode forKey:kQYKeyLocalDisplayMode];
+    [d setBool:_localLoop forKey:kQYKeyLocalLoop];
+    [d setInteger:_audioMode forKey:kQYKeyAudioMode];
+    [d setBool:_audioFollowVideo forKey:kQYKeyAudioFollowVideo];
     [d synchronize];
     [[NSNotificationCenter defaultCenter] postNotificationName:QYConfigChangedNotification object:self];
 }

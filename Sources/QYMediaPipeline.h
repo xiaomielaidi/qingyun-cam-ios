@@ -45,6 +45,7 @@
 // Local video source: loop-play a video selected from Photos / Files.
 // ---------------------------------------------------------------------------
 @interface QYLocalVideoSource : NSObject
+@property (nonatomic, assign) BOOL loops;
 @property (nonatomic, copy) void (^onPixelBuffer)(CVPixelBufferRef pixelBuffer);
 @property (nonatomic, copy) void (^onStatus)(NSString *status);
 - (instancetype)initWithURL:(NSURL *)url;
