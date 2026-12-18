@@ -1,4 +1,4 @@
-# QingyunCam — 箐云/播了么推流助手 iOS 注入插件（复刻版）
+# QingFengCam — 箐云/播了么推流助手 iOS 注入插件（复刻版）
 
 配合 PC 端「箐云推流助手（授权版）」使用：把 PC 上 OBS 推过来的画面/声音替换进 iPhone 直播 App（抖音/快手等）的摄像头与麦克风预览及直播流。
 
@@ -50,13 +50,13 @@
 
 安装步骤：
 
-1. 用 GitHub Actions 或 macOS + Xcode 构建得到 `build/QingyunCam.dylib`（见下文）。
+1. 用 GitHub Actions 或 macOS + Xcode 构建得到 `build/QingFengCam.dylib`（见下文）。
 2. 在手机上确认 TrollStore 与 TrollFools 已安装。
-3. 打开 TrollFools，选择已安装的抖音（`com.ss.iphone.ugc.Aweme`）/快手（`com.jiangjia.gif`），注入 `QingyunCam.dylib`；如注入器要求，让其自动重签。
+3. 打开 TrollFools，选择已安装的抖音（`com.ss.iphone.ugc.Aweme`）/快手（`com.jiangjia.gif`），注入 `QingFengCam.dylib`；如注入器要求，让其自动重签。
    - 若抖音是 App Store 加密版本且注入器无法直接处理，需要先获得解密后的 IPA 再注入重签（不同注入器能力不同）。
 4. 启动抖音，页面出现可拖动的 **“替换画面/替换中”** 悬浮球即注入成功。
 
-> 注：`QingyunCam.plist` 仅用于越狱/TrollStore 系统级 tweak 安装（按 Bundle ID 过滤）；TrollFools 直接注入 dylib 时不使用该过滤文件，但本插件本身不限制目标 Bundle，可注入到任意使用 AVFoundation 采集的直播 App 做测试。
+> 注：`QingFengCam.plist` 仅用于越狱/TrollStore 系统级 tweak 安装（按 Bundle ID 过滤）；TrollFools 直接注入 dylib 时不使用该过滤文件，但本插件本身不限制目标 Bundle，可注入到任意使用 AVFoundation 采集的直播 App 做测试。
 
 ## 使用
 
@@ -74,20 +74,20 @@
 3. 在 PC 工具中点击“检测手机”/“开启直连”。PC 会连接 29100/29101 并推流；插件收到配置/画面后会自动开启替换（也可手动开关）。
 4. 面板显示“USB 画面通道已连接 / USB 声音通道已连接”后，在直播 App 中开启画面替换/开播。
 
-日志：在 Mac 控制台或 `idevicesyslog` 过滤 `[QingyunCam]`。
+日志：在 Mac 控制台或 `idevicesyslog` 过滤 `[QingFengCam]`。
 
 ## 构建
 
 ### 方式 A：GitHub Actions（无需本地 Mac）
 
-把本目录推送到 GitHub 仓库，Actions 会自动运行 `.github/workflows/build.yml`，在 `macos-15` 上用 Xcode 编译并上传 `QingyunCam.dylib` 产物。
+把本目录推送到 GitHub 仓库，Actions 会自动运行 `.github/workflows/build.yml`，在 `macos-15` 上用 Xcode 编译并上传 `QingFengCam.dylib` 产物。
 
 ### 方式 B：macOS + Xcode 本机
 
 ```bash
 chmod +x scripts/build-dylib.sh
 bash scripts/build-dylib.sh
-# 产物：build/QingyunCam.dylib（lipo 合并 arm64 + arm64e）
+# 产物：build/QingFengCam.dylib（lipo 合并 arm64 + arm64e）
 ```
 
 ### 方式 C：Theos
@@ -124,4 +124,4 @@ scripts/build-dylib.sh         macOS clang 直接构建脚本
 
 ## 注意
 
-本目录是源码工程，当前环境为 Windows，无法在本机完成 iOS 编译与真机验证；请用上面的 macOS/GitHub Actions 完成首次构建，然后按真机日志（`[QingyunCam]`）对具体抖音版本做一次联调。
+本目录是源码工程，当前环境为 Windows，无法在本机完成 iOS 编译与真机验证；请用上面的 macOS/GitHub Actions 完成首次构建，然后按真机日志（`[QingFengCam]`）对具体抖音版本做一次联调。

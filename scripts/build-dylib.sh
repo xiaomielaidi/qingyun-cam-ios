@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build QingyunCam.dylib directly with Xcode clang (no Theos required).
+# Build QingFengCam.dylib directly with Xcode clang (no Theos required).
 # Requires macOS + Xcode (iPhoneOS SDK).
 set -euo pipefail
 
@@ -48,7 +48,7 @@ announce_errors() {
 SRCS=(Sources/*.m)
 OUTPUTS=()
 for arch in $ARCHS; do
-    out="$OUT/QingyunCam-$arch.dylib"
+    out="$OUT/QingFengCam-$arch.dylib"
     clog="$OUT/clang-$arch.log"
     echo "==> compiling $arch (iOS $MIN_IOS)"
     if ! xcrun --sdk iphoneos clang \
@@ -64,7 +64,7 @@ for arch in $ARCHS; do
         -Wno-deprecated-declarations \
         -Wno-unguarded-availability-new \
         -I Sources \
-        -install_name "@rpath/QingyunCam.dylib" \
+        -install_name "@rpath/QingFengCam.dylib" \
         "${FRAMEWORKS[@]}" \
         -o "$out" \
         "${SRCS[@]}" >"$clog" 2>&1; then
@@ -78,18 +78,18 @@ for arch in $ARCHS; do
 done
 
 if [ "${#OUTPUTS[@]}" -gt 1 ]; then
-    lipo -create "${OUTPUTS[@]}" -output "$OUT/QingyunCam.dylib"
+    lipo -create "${OUTPUTS[@]}" -output "$OUT/QingFengCam.dylib"
 else
-    cp "${OUTPUTS[0]}" "$OUT/QingyunCam.dylib"
+    cp "${OUTPUTS[0]}" "$OUT/QingFengCam.dylib"
 fi
 
 if command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign - "$OUT/QingyunCam.dylib" || \
+    codesign --force --sign - "$OUT/QingFengCam.dylib" || \
         echo "warning: ad-hoc codesign failed; TrollFools may sign it for you, or use ldid -S"
 fi
 if command -v ldid >/dev/null 2>&1; then
-    ldid -S "$OUT/QingyunCam.dylib" || true
+    ldid -S "$OUT/QingFengCam.dylib" || true
 fi
 
-echo "built: $OUT/QingyunCam.dylib"
-file "$OUT/QingyunCam.dylib" || true
+echo "built: $OUT/QingFengCam.dylib"
+file "$OUT/QingFengCam.dylib" || true

@@ -520,7 +520,7 @@ static BOOL QYImageShouldInterpose(const struct mach_header *mh) {
         if (_dyld_get_image_header(i) == mh) {
             const char *name = _dyld_get_image_name(i);
             if (!name) return NO;
-            if (strstr(name, "QingyunCam") != NULL) return NO;
+            if (strstr(name, "QingFengCam") != NULL || strstr(name, "QingyunCam") != NULL) return NO;
             if (strstr(name, ".app/") != NULL) return YES;
             return NO;
         }
