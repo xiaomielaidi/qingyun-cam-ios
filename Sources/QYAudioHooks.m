@@ -355,6 +355,50 @@ static OSStatus QY_AudioUnitRender(AudioUnit inUnit, AudioUnitRenderActionFlags 
     return st;
 }
 
+#pragma mark - Extra detection hooks
+
+static OSStatus (*gOrigAudioComponentInstanceNew)(AudioComponent, AudioComponentInstance *) = NULL;
+static OSStatus (*gOrigAudioOutputUnitStart)(AudioUnit) = NULL;
+static OSStatus (*gOrigAudioUnitSetProperty)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32) = NULL;
+static OSStatus (*gOrigAudioQueueStart)(AudioQueueRef, const AudioTimeStamp *) = NULL;
+static OSStatus (*gOrigAudioUnitAddRenderNotify)(AudioUnit, AURenderCallback, void *) = NULL;
+
+static OSStatus QY_AudioComponentInstanceNew(AudioComponent inComponent, AudioComponentInstance *outInstance) {
+    static int count = 0;
+    OSStatus st = gOrigAudioComponentInstanceNew ? gOrigAudioComponentInstanceNew(inComponent, outInstance) : -50;
+    if (count++ < 12) {
+        QYLog(@"AudioComponentInstanceNew call: comp=%p -> unit=%p st=%d", inComponent, outInstance ? *outInstance : NULL, (int)st);
+    }
+    return st;
+}
+
+static OSStatus QY_AudioOutputUnitStart(AudioUnit ci) {
+    static int count = 0;
+    if (count++ < 12) QYLog(@"AudioOutputUnitStart call: unit=%p", ci);
+    return gOrigAudioOutputUnitStart ? gOrigAudioOutputUnitStart(ci) : -50;
+}
+
+static OSStatus QY_AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID inID, AudioUnitScope inScope,
+                                        AudioUnitElement inElement, const void *inData, UInt32 inDataSize) {
+    static int count = 0;
+    if (count++ < 60) {
+        QYLog(@"AudioUnitSetProperty call: unit=%p id=%u scope=%u elem=%u size=%u", inUnit, (unsigned)inID, (unsigned)inScope, (unsigned)inElement, (unsigned)inDataSize);
+    }
+    return gOrigAudioUnitSetProperty ? gOrigAudioUnitSetProperty(inUnit, inID, inScope, inElement, inData, inDataSize) : -50;
+}
+
+static OSStatus QY_AudioQueueStart(AudioQueueRef inAQ, const AudioTimeStamp *inStartTime) {
+    static int count = 0;
+    if (count++ < 12) QYLog(@"AudioQueueStart call: aq=%p", inAQ);
+    return gOrigAudioQueueStart ? gOrigAudioQueueStart(inAQ, inStartTime) : -50;
+}
+
+static OSStatus QY_AudioUnitAddRenderNotify(AudioUnit inUnit, AURenderCallback inCallback, void *inRefCon) {
+    static int count = 0;
+    if (count++ < 12) QYLog(@"AudioUnitAddRenderNotify call: unit=%p cb=%p", inUnit, (void *)inCallback);
+    return gOrigAudioUnitAddRenderNotify ? gOrigAudioUnitAddRenderNotify(inUnit, inCallback, inRefCon) : -50;
+}
+
 #pragma mark - Image interposition
 
 typedef struct {
@@ -364,7 +408,7 @@ typedef struct {
 
 typedef void (*QYDyldDynamicInterposeFn)(const struct mach_header *, const QYInterposeTuple *, size_t);
 
-static QYInterposeTuple gQYInterposeTuples[2];
+static QYInterposeTuple gQYInterposeTuples[8];
 static size_t gQYInterposeTupleCount = 0;
 static QYDyldDynamicInterposeFn gQYInterposeFn = NULL;
 static const struct mach_header *gQYInterposedImages[256];
@@ -393,6 +437,17 @@ static void QYInterposeImage(const struct mach_header *mh) {
     if (gQYInterposedImageCount < 256) {
         gQYInterposedImages[gQYInterposedImageCount++] = mh;
     }
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        if (_dyld_get_image_header(i) == mh) {
+            const char *name = _dyld_get_image_name(i);
+            if (name) {
+                const char *base = strrchr(name, '/');
+                QYLog(@"interposed image: %s", base ? base + 1 : name);
+            }
+            break;
+        }
+    }
 }
 
 static void QYImageAdded(const struct mach_header *mh, intptr_t slide) {
@@ -420,6 +475,13 @@ static void QYInstallAudioInterpose(void) {
         gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)gOrigAudioQueueNewInput;
         gQYInterposeTupleCount++;
     }
+#define QY_ADD_TUPLE(orig, repl) do { if ((orig) != NULL && gQYInterposeTupleCount < 8) { gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)(repl); gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)(orig); gQYInterposeTupleCount++; } } while (0)
+    QY_ADD_TUPLE(gOrigAudioComponentInstanceNew, QY_AudioComponentInstanceNew);
+    QY_ADD_TUPLE(gOrigAudioOutputUnitStart, QY_AudioOutputUnitStart);
+    QY_ADD_TUPLE(gOrigAudioUnitSetProperty, QY_AudioUnitSetProperty);
+    QY_ADD_TUPLE(gOrigAudioQueueStart, QY_AudioQueueStart);
+    QY_ADD_TUPLE(gOrigAudioUnitAddRenderNotify, QY_AudioUnitAddRenderNotify);
+#undef QY_ADD_TUPLE
     if (gQYInterposeTupleCount == 0) return;
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -457,10 +519,17 @@ void QYInstallAudioHooks(void) {
         }
 
         void *audioToolbox = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY);
-        gOrigAudioUnitRender = (OSStatus (*)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *))dlsym(audioToolbox ? audioToolbox : RTLD_DEFAULT, "AudioUnitRender");
+        void *ath = audioToolbox ? audioToolbox : RTLD_DEFAULT;
+        gOrigAudioUnitRender = (OSStatus (*)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *))dlsym(ath, "AudioUnitRender");
         if (!gOrigAudioUnitRender) gOrigAudioUnitRender = (OSStatus (*)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *))dlsym(RTLD_DEFAULT, "AudioUnitRender");
-        gOrigAudioQueueNewInput = (OSStatus (*)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *))dlsym(audioToolbox ? audioToolbox : RTLD_DEFAULT, "AudioQueueNewInput");
+        gOrigAudioQueueNewInput = (OSStatus (*)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *))dlsym(ath, "AudioQueueNewInput");
         if (!gOrigAudioQueueNewInput) gOrigAudioQueueNewInput = (OSStatus (*)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *))dlsym(RTLD_DEFAULT, "AudioQueueNewInput");
+        gOrigAudioComponentInstanceNew = (OSStatus (*)(AudioComponent, AudioComponentInstance *))dlsym(ath, "AudioComponentInstanceNew");
+        gOrigAudioOutputUnitStart = (OSStatus (*)(AudioUnit))dlsym(ath, "AudioOutputUnitStart");
+        gOrigAudioUnitSetProperty = (OSStatus (*)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32))dlsym(ath, "AudioUnitSetProperty");
+        gOrigAudioQueueStart = (OSStatus (*)(AudioQueueRef, const AudioTimeStamp *))dlsym(ath, "AudioQueueStart");
+        gOrigAudioUnitAddRenderNotify = (OSStatus (*)(AudioUnit, AURenderCallback, void *))dlsym(ath, "AudioUnitAddRenderNotify");
+        QYLog(@"audio detect originals: newUnit=%p startUnit=%p setProp=%p qStart=%p addNotify=%p", (void*)gOrigAudioComponentInstanceNew, (void*)gOrigAudioOutputUnitStart, (void*)gOrigAudioUnitSetProperty, (void*)gOrigAudioQueueStart, (void*)gOrigAudioUnitAddRenderNotify);
         QYLog(@"audio hook originals: AudioUnitRender=%p AudioQueueNewInput=%p", (void *)gOrigAudioUnitRender, (void *)gOrigAudioQueueNewInput);
         QYInstallAudioInterpose();
     }

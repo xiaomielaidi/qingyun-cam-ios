@@ -106,6 +106,7 @@ static void qySetVideoDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t 
         if (origSetVideoDelegate) origSetVideoDelegate(self, _cmd, delegate, queue);
         return;
     }
+    QYLog(@"AVCaptureVideoDataOutput setSampleBufferDelegate: %@ queue=%p", NSStringFromClass([delegate class]), queue);
     QYVideoDelegateProxy *proxy = [[QYVideoDelegateProxy alloc] init];
     proxy.originalDelegate = delegate;
     proxy.output = (AVCaptureVideoDataOutput *)self;
@@ -124,6 +125,7 @@ static void qySetAudioDelegate(id self, SEL _cmd, id delegate, dispatch_queue_t 
         if (origSetAudioDelegate) origSetAudioDelegate(self, _cmd, delegate, queue);
         return;
     }
+    QYLog(@"AVCaptureAudioDataOutput setSampleBufferDelegate: %@ queue=%p", NSStringFromClass([delegate class]), queue);
     QYAudioDelegateProxy *proxy = [[QYAudioDelegateProxy alloc] init];
     proxy.originalDelegate = delegate;
     proxy.output = (AVCaptureAudioDataOutput *)self;
@@ -146,6 +148,37 @@ static void qyPreviewSetSession(id self, SEL _cmd, AVCaptureSession *session) {
     if ([self isKindOfClass:[AVCaptureVideoPreviewLayer class]]) {
         [[QYController shared] registerPreviewLayer:(AVCaptureVideoPreviewLayer *)self];
     }
+}
+
+static void (*origSessionStartRunning)(id, SEL) = NULL;
+static void qySessionStartRunning(id self, SEL _cmd) {
+    AVCaptureSession *session = (AVCaptureSession *)self;
+    @try {
+        NSArray *outputs = session.outputs;
+        NSMutableArray *desc = [NSMutableArray array];
+        for (AVCaptureOutput *out in outputs) {
+            [desc addObject:NSStringFromClass([out class])];
+            if ([out isKindOfClass:[AVCaptureAudioDataOutput class]]) {
+                AVCaptureAudioDataOutput *ao = (AVCaptureAudioDataOutput *)out;
+                id del = ao.sampleBufferDelegate;
+                dispatch_queue_t q = ao.sampleBufferCallbackQueue;
+                QYLog(@"AVCaptureSession startRunning: audio output delegate=%@ queue=%p", del ? NSStringFromClass([del class]) : @"nil", q);
+                if (del && q && ![del isKindOfClass:[QYAudioDelegateProxy class]]) {
+                    qySetAudioDelegate(ao, @selector(setSampleBufferDelegate:queue:), del, q);
+                }
+            }
+        }
+        QYLog(@"AVCaptureSession startRunning outputs=%@", desc);
+    } @catch (NSException *e) {
+        QYLog(@"startRunning inspect exception: %@", e);
+    }
+    if (origSessionStartRunning) origSessionStartRunning(self, _cmd);
+}
+
+static BOOL (*origEngineStart)(id, SEL, NSError **) = NULL;
+static BOOL qyEngineStart(id self, SEL _cmd, NSError **error) {
+    QYLog(@"AVAudioEngine startAndReturnError called: %@", self);
+    return origEngineStart ? origEngineStart(self, _cmd, error) : NO;
 }
 
 static IMP QYSwizzle(Class cls, SEL sel, IMP newImp) {
@@ -177,6 +210,10 @@ __attribute__((constructor)) static void QYPluginInit(void) {
         origPreviewSetSession = (void (*)(id, SEL, AVCaptureSession *))QYSwizzle([AVCaptureVideoPreviewLayer class],
                   @selector(setSession:),
                   (IMP)qyPreviewSetSession);
+        origSessionStartRunning = (void (*)(id, SEL))QYSwizzle([AVCaptureSession class],
+                  @selector(startRunning), (IMP)qySessionStartRunning);
+        origEngineStart = (BOOL (*)(id, SEL, NSError **))QYSwizzle([AVAudioEngine class],
+                  @selector(startAndReturnError:), (IMP)qyEngineStart);
         QYInstallAudioHooks();
         [[QYController shared] start];
         dispatch_async(dispatch_get_main_queue(), ^{
