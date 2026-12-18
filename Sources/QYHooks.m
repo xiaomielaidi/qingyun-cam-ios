@@ -30,7 +30,11 @@ static const void *kQYAudioProxyKey = &kQYAudioProxyKey;
     }
     CMSampleBufferRef toSend = replacement ? replacement : sampleBuffer;
     if ([delegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
-        [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+        @try {
+            [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+        } @catch (NSException *e) {
+            QYLog(@"host video delegate exception: %@", e);
+        }
     }
     if (replacement) CFRelease(replacement);
 }
@@ -67,7 +71,11 @@ static const void *kQYAudioProxyKey = &kQYAudioProxyKey;
     }
     CMSampleBufferRef toSend = replacement ? replacement : sampleBuffer;
     if ([delegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
-        [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+        @try {
+            [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+        } @catch (NSException *e) {
+            QYLog(@"host audio delegate exception: %@", e);
+        }
     }
     if (replacement) CFRelease(replacement);
 }
@@ -153,6 +161,7 @@ static IMP QYSwizzle(Class cls, SEL sel, IMP newImp) {
 
 __attribute__((constructor)) static void QYPluginInit(void) {
     @autoreleasepool {
+        QYInstallCrashHandlers();
         QYLog(@"plugin loaded pid=%d bundle=%@", getpid(), NSBundle.mainBundle.bundleIdentifier);
         [QYConfig shared];
         origSetVideoDelegate = (void (*)(id, SEL, id, dispatch_queue_t))QYSwizzle([AVCaptureVideoDataOutput class],

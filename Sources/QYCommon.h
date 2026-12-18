@@ -54,5 +54,7 @@ static inline uint64_t QYReadBE64(const uint8_t *p) {
 }
 
 void QYLog(NSString *fmt, ...);
+NSString *QYLogText(void);
+void QYInstallCrashHandlers(void);
 
 #endif /* QYCommon_h */

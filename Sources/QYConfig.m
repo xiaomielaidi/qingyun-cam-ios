@@ -47,7 +47,7 @@ static NSString *const kQYKeyAudioFollowVideo= @"qy.audioFollowVideo";
         kQYKeyHttpAudioPort : @(QY_DEFAULT_HTTP_AUDIO_PORT),
         kQYKeyVideoPort     : @(QY_DEFAULT_VIDEO_PORT),
         kQYKeyAudioPort     : @(QY_DEFAULT_AUDIO_PORT),
-        kQYKeyAutoEnableUSB : @YES,
+        kQYKeyAutoEnableUSB : @NO,
         kQYKeyMirror        : @NO,
         kQYKeyRotation      : @0,
         kQYKeyBlendEnabled  : @NO,

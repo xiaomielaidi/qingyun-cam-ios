@@ -32,6 +32,11 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     return [NSString stringWithFormat:@"%ld小时%ld分钟", (long)h, (long)m];
 }
 
+@interface QYLogViewController : UIViewController
+@property (nonatomic, copy) NSString *logText;
+@property (nonatomic, strong) UITextView *textView;
+@end
+
 @interface QYOverlayRootViewController : UIViewController <UITextFieldDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic, strong) UIButton *floatButton;
 @property (nonatomic, strong) UIView *panel;
@@ -43,6 +48,8 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 @property (nonatomic, strong) UISwitch *micSwitch;
 @property (nonatomic, strong) UIButton *applyButton;
 @property (nonatomic, strong) UIButton *closeButton;
+@property (nonatomic, strong) UIButton *startButton;
+@property (nonatomic, strong) UIButton *logButton;
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) UIButton *localVideoButton;
 @property (nonatomic, strong) UIButton *clearLocalVideoButton;
@@ -100,6 +107,15 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     [self.panel addSubview:self.titleLabel];
 
+    self.logButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.logButton setTitle:@"日志" forState:UIControlStateNormal];
+    [self.logButton setTitleColor:[UIColor colorWithWhite:0.9 alpha:1] forState:UIControlStateNormal];
+    self.logButton.titleLabel.font = [UIFont systemFontOfSize:11];
+    self.logButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    self.logButton.layer.cornerRadius = 6;
+    [self.logButton addTarget:self action:@selector(onShowLogs:) forControlEvents:UIControlEventTouchUpInside];
+    [self.panel addSubview:self.logButton];
+
     self.statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.statusLabel.textColor = [UIColor colorWithWhite:0.86 alpha:1];
     self.statusLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
@@ -107,6 +123,15 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
     self.statusLabel.text = @"正在初始化…";
     [self.panel addSubview:self.statusLabel];
+
+    self.startButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.startButton setTitle:@"▶ 开始替换" forState:UIControlStateNormal];
+    [self.startButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.startButton.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    self.startButton.backgroundColor = [UIColor colorWithRed:0.13 green:0.68 blue:0.40 alpha:1];
+    self.startButton.layer.cornerRadius = 9;
+    [self.startButton addTarget:self action:@selector(onStartButton:) forControlEvents:UIControlEventTouchUpInside];
+    [self.panel addSubview:self.startButton];
 
     self.transportControl = [[UISegmentedControl alloc] initWithItems:@[@"自动", @"局域网", @"USB", @"本地视频"]];
     self.transportControl.selectedSegmentIndex = 0;
@@ -312,12 +337,14 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
         }
     }
     CGFloat panelW = MIN(342.0, b.size.width - 24.0);
-    CGFloat panelH = MIN(628.0, b.size.height - 32.0);
+    CGFloat panelH = MIN(642.0, b.size.height - 16.0);
     self.panel.frame = CGRectMake((b.size.width - panelW) / 2.0, (b.size.height - panelH) / 2.0, panelW, panelH);
 
     CGFloat x = 16, y = 12, w = panelW - 32;
-    self.titleLabel.frame = CGRectMake(x, y, w, 22); y += 27;
-    self.statusLabel.frame = CGRectMake(x, y, w, 92); y += 97;
+    self.titleLabel.frame = CGRectMake(x, y, w - 64, 22);
+    self.logButton.frame = CGRectMake(x + w - 56, y - 2, 56, 27); y += 29;
+    self.statusLabel.frame = CGRectMake(x, y, w, 88); y += 93;
+    self.startButton.frame = CGRectMake(x, y, w, 38); y += 45;
     self.transportControl.frame = CGRectMake(x, y, w, 32); y += 38;
     self.hostField.frame = CGRectMake(x, y, w, 34); y += 39;
     self.localVideoButton.frame = CGRectMake(x, y, 108, 30);
@@ -378,15 +405,23 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.periodicDurationControl.selectedSegmentIndex = durIdx;
     self.periodicHintLabel.text = [NSString stringWithFormat:@"每隔%@完整显示真实镜头%ld秒；OBS 断流时暂停。",
                                    intervalText, (long)cfg.periodicDuration];
-    self.hintLabel.text = [NSString stringWithFormat:@"LAN: %@:%ld / %ld   USB 监听: %ld/%ld",
+    self.hintLabel.text = [NSString stringWithFormat:@"点悬浮球打开面板，再点开始替换。LAN: %@:%ld / %ld  USB: %ld/%ld",
                            cfg.pcHost, (long)cfg.hlsPort, (long)cfg.httpAudioPort,
                            (long)cfg.videoPort, (long)cfg.audioPort];
     [self updateFloatButton];
+    [self updateStartButton];
+}
+
+- (void)updateStartButton {
+    BOOL on = [QYConfig shared].enabled;
+    [self.startButton setTitle:(on ? @"■ 停止替换" : @"▶ 开始替换") forState:UIControlStateNormal];
+    self.startButton.backgroundColor = on ? [UIColor colorWithRed:0.78 green:0.28 blue:0.24 alpha:1]
+                                          : [UIColor colorWithRed:0.13 green:0.68 blue:0.40 alpha:1];
 }
 
 - (void)updateFloatButton {
     BOOL on = [QYConfig shared].enabled;
-    [self.floatButton setTitle:on ? @"替换\n中" : @"替换\n画面" forState:UIControlStateNormal];
+    [self.floatButton setTitle:on ? @"替换\n中" : @"设置\n面板" forState:UIControlStateNormal];
     self.floatButton.layer.borderColor = (on ? [UIColor colorWithRed:0.13 green:0.78 blue:0.45 alpha:1] : [UIColor colorWithWhite:0.55 alpha:1]).CGColor;
     self.floatButton.backgroundColor = on ? [UIColor colorWithRed:0.06 green:0.42 blue:0.24 alpha:0.92]
                                           : [UIColor colorWithWhite:0.08 alpha:0.86];
@@ -395,6 +430,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 - (void)onTimer:(NSTimer *)timer {
     self.statusLabel.text = [[QYController shared] statusText];
     [self updateFloatButton];
+    [self updateStartButton];
     QYConfig *cfg = [QYConfig shared];
     if (self.enableSwitch.on != cfg.enabled) self.enableSwitch.on = cfg.enabled;
     if (self.micSwitch.on != cfg.micEnabled) self.micSwitch.on = cfg.micEnabled;
@@ -407,9 +443,23 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 #pragma mark - Actions
 
 - (void)onFloatTap:(UIButton *)sender {
+    [self showPanel];
+}
+
+- (void)showPanel {
+    self.panel.hidden = NO;
+    [self syncUIFromConfig];
+    [self.view bringSubviewToFront:self.panel];
+}
+
+- (void)onStartButton:(UIButton *)sender {
     QYController *controller = [QYController shared];
     [controller setEnabled:![controller isEnabled]];
     [self updateFloatButton];
+    [self updateStartButton];
+    if (self.enableSwitch.on != [QYConfig shared].enabled) {
+        self.enableSwitch.on = [QYConfig shared].enabled;
+    }
 }
 
 - (void)onPan:(UIPanGestureRecognizer *)pan {
@@ -433,11 +483,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 
 - (void)onLongPress:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
-    self.panel.hidden = !self.panel.hidden;
-    if (!self.panel.hidden) {
-        [self syncUIFromConfig];
-        [self.view bringSubviewToFront:self.panel];
-    }
+    [self showPanel];
 }
 
 - (void)onTransportChanged:(UISegmentedControl *)sc {
@@ -447,6 +493,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 - (void)onEnableSwitch:(UISwitch *)sw {
     [[QYController shared] setEnabled:sw.on];
     [self updateFloatButton];
+    [self updateStartButton];
 }
 
 - (void)onMicSwitch:(UISwitch *)sw {
@@ -615,8 +662,57 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     [self syncUIFromConfig];
 }
 
+- (void)onShowLogs:(UIButton *)sender {
+    QYLogViewController *vc = [[QYLogViewController alloc] init];
+    vc.logText = QYLogText();
+    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
 - (void)onClosePanel:(UIButton *)sender {
     self.panel.hidden = YES;
+}
+
+@end
+
+#pragma mark - Log viewer
+
+@implementation QYLogViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.04 alpha:0.98];
+    self.textView = [[UITextView alloc] initWithFrame:CGRectZero];
+    self.textView.editable = NO;
+    self.textView.selectable = YES;
+    self.textView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06];
+    self.textView.textColor = [UIColor colorWithWhite:0.92 alpha:1];
+    self.textView.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
+    self.textView.text = self.logText.length ? self.logText : @"暂无日志";
+    [self.view addSubview:self.textView];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setTitle:@"关闭" forState:UIControlStateNormal];
+    [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    close.backgroundColor = [UIColor colorWithRed:0.23 green:0.51 blue:0.96 alpha:1];
+    close.layer.cornerRadius = 8;
+    close.tag = 201;
+    [close addTarget:self action:@selector(onClose:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:close];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect b = self.view.bounds;
+    CGFloat top = 44;
+    self.textView.frame = CGRectMake(12, top, b.size.width - 24, b.size.height - top - 64);
+    UIButton *close = [self.view viewWithTag:201];
+    close.frame = CGRectMake((b.size.width - 120) / 2.0, b.size.height - 52, 120, 38);
+}
+
+- (void)onClose:(UIButton *)sender {
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 @end

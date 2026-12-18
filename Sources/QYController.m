@@ -238,18 +238,21 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
         NSData *pps = [payload subdataWithRange:NSMakeRange(4 + spsLen, ppsLen)];
         QYLog(@"USB config SPS=%u bytes, PPS=%u bytes", (unsigned)spsLen, (unsigned)ppsLen);
         [_decoder setSPS:sps pps:pps];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_usbStatus = @"USB 已收到视频配置(SPS/PPS)";
+        });
         if (!self->_usbFPSOptimized) {
             self->_usbFPSOptimized = YES;
             dispatch_async(dispatch_get_main_queue(), ^{ [self optimizeUSBCameraFrameRate]; });
-        }
-        if (cfg.autoEnableUSB && !cfg.enabled) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self setEnabled:YES]; });
         }
     } else if (type == QY_PKT_VIDEO) {
         if (payload.length == 0) return;
         if (!self->_loggedFirstUSBPacket) {
             self->_loggedFirstUSBPacket = YES;
             QYLog(@"USB first video packet: len=%lu flags=%u ts=%llu", (unsigned long)payload.length, flags, (unsigned long long)ts);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_usbStatus = @"USB 已收到视频数据，等待解码";
+            });
         }
         if (!self->_usbFPSOptimized) {
             self->_usbFPSOptimized = YES;
@@ -266,12 +269,12 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     if ([cfg.transport isEqualToString:@"lan"]) return;
     if (!_loggedFirstUSBFrame) {
         _loggedFirstUSBFrame = YES;
-        QYLog(@"USB first decoded frame: %zux%zu", CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer));
+        QYLog(@"USB first decoded frame: %zux%zu format=%u", CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer), CVPixelBufferGetPixelFormatType(pixelBuffer));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_usbStatus = @"USB 已解码画面，请在面板点开始替换";
+        });
     }
     [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
-    if (cfg.autoEnableUSB && !cfg.enabled) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self setEnabled:YES]; });
-    }
 }
 
 - (void)handleAudioChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload {
@@ -280,15 +283,11 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
         if (!_loggedFirstUSBAudio) {
             _loggedFirstUSBAudio = YES;
             QYLog(@"USB first audio packet: len=%lu", (unsigned long)payload.length);
-        }
-        [[QYMediaPipeline shared] appendAudioPCM:payload];
-        QYConfig *cfg = [QYConfig shared];
-        if (cfg.autoEnableUSB && !cfg.micEnabled) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                QYConfig *c = [QYConfig shared];
-                if (c.autoEnableUSB && !c.micEnabled) { c.micEnabled = YES; [c save]; }
+                self->_usbStatus = @"USB 已收到音频数据";
             });
         }
+        [[QYMediaPipeline shared] appendAudioPCM:payload];
     }
 }
 
@@ -511,7 +510,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     QYMediaPipeline *pipeline = [QYMediaPipeline shared];
     NSString *state = cfg.enabled ? @"已开启" : @"未开启";
     return [NSString stringWithFormat:
-            @"开关: %@  麦克风: %@\n模式: %@\n电脑: %@\n视频: %@\n音频: %@\nLAN: %@ / %@\n本地: %@\nUSB: %@",
+            @"开关: %@  麦克风: %@\n模式: %@  电脑: %@\n视频: %@\n音频: %@\nLAN: %@ / %@\n本地: %@\nUSB: %@ (通道 视频:%@ 音频:%@)",
             state,
             cfg.micEnabled ? @"替换" : @"原声",
             [cfg transportDisplayName],
@@ -521,7 +520,9 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
             _lanVideoStatus ?: @"-",
             _lanAudioStatus ?: @"-",
             _localStatus ?: @"-",
-            _usbStatus ?: @"-"];
+            _usbStatus ?: @"-",
+            _usbVideoConnected ? @"连" : @"断",
+            _usbAudioConnected ? @"连" : @"断"];
 }
 
 @end

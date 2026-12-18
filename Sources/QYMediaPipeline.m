@@ -43,10 +43,22 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     BOOL _wasPeriodicEnabled;
     VTPixelTransferSessionRef _pixelTransferSession;
     BOOL _loggedFirstVideoReplace;
+    BOOL _loggedFirstVideoConvert;
+    BOOL _loggedFirstAudioReplace;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
 @end
+
+static NSData *QYStripH264StartCode(NSData *data) {
+    if (!data || data.length == 0) return data;
+    const uint8_t *b = data.bytes;
+    NSUInteger off = 0;
+    if (data.length >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1) off = 4;
+    else if (data.length >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1) off = 3;
+    if (off == 0) return data;
+    return [data subdataWithRange:NSMakeRange(off, data.length - off)];
+}
 
 @implementation QYMediaPipeline
 
@@ -234,6 +246,10 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     uint32_t dstFormat = CVPixelBufferGetPixelFormatType(origImage);
     size_t srcWidth = CVPixelBufferGetWidth(src);
     size_t srcHeight = CVPixelBufferGetHeight(src);
+    if (!_loggedFirstVideoConvert) {
+        _loggedFirstVideoConvert = YES;
+        QYLog(@"video substitute request: orig format=%u %zux%zu, src %zux%zu", dstFormat, dstWidth, dstHeight, srcWidth, srcHeight);
+    }
     if (dstWidth == 0 || dstHeight == 0 || srcWidth == 0 || srcHeight == 0) {
         CVPixelBufferRelease(src);
         return NULL;
@@ -420,7 +436,9 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     }
     [_lock unlock];
 
+    if ((asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0) return NULL;
     UInt32 bytesPerFrame = (isFloat ? 4 : 2) * channels;
+    if (asbd->mBytesPerFrame != 0 && asbd->mBytesPerFrame != bytesPerFrame) return NULL;
     NSUInteger outBytes = numSamples * bytesPerFrame;
     NSMutableData *outData = [NSMutableData dataWithLength:outBytes];
     if (!outData) return NULL;
@@ -477,6 +495,10 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     st = CMSampleBufferCreateReady(kCFAllocatorDefault, block, fmt, numSamples, 1, &timing, 1, &sampleSize, &outBuffer);
     CFRelease(block);
     if (st != noErr) return NULL;
+    if (!_loggedFirstAudioReplace) {
+        _loggedFirstAudioReplace = YES;
+        QYLog(@"first audio replacement frame: numSamples=%zu rate=%.0f ch=%u %@", numSamples, destRate, (unsigned)channels, isFloat ? @"float32" : @"int16");
+    }
     return outBuffer;
 }
 
@@ -494,6 +516,7 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     NSUInteger _generation;
     CFAbsoluteTime _lastPlayAttempt;
     BOOL _restartScheduled;
+    BOOL _loggedFirstFrame;
 }
 - (void)setupPlayer;
 - (void)teardownPlayer;
@@ -577,6 +600,10 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
         CMTime displayTime = kCMTimeZero;
         CVPixelBufferRef pb = [_output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:&displayTime];
         if (pb) {
+            if (!_loggedFirstFrame) {
+                _loggedFirstFrame = YES;
+                QYLog(@"HLS first frame: %zux%zu format=%u", CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetPixelFormatType(pb));
+            }
             if (_onPixelBuffer) _onPixelBuffer(pb);
             CVPixelBufferRelease(pb);
         }
@@ -892,7 +919,12 @@ static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 }
 
 - (void)setSPS:(NSData *)sps pps:(NSData *)pps {
-    if (sps.length < 4 || pps.length < 2) return;
+    sps = QYStripH264StartCode(sps);
+    pps = QYStripH264StartCode(pps);
+    if (sps.length < 4 || pps.length < 2) {
+        QYLog(@"H264 SPS/PPS too short: sps=%lu pps=%lu", (unsigned long)sps.length, (unsigned long)pps.length);
+        return;
+    }
     [_lock lock];
     if (_sps && _pps && [_sps isEqualToData:sps] && [_pps isEqualToData:pps]) {
         [_lock unlock];
@@ -934,6 +966,9 @@ static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     if (st != noErr || !_session) {
         QYLog(@"VTDecompressionSessionCreate failed: %d", (int)st);
         _session = NULL;
+    } else {
+        CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(_formatDesc);
+        QYLog(@"H264 decoder ready: %dx%d sps=%lu pps=%lu", (int)dims.width, (int)dims.height, (unsigned long)sps.length, (unsigned long)pps.length);
     }
     [_lock unlock];
 }
