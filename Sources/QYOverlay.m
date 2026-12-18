@@ -700,6 +700,16 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     close.tag = 201;
     [close addTarget:self action:@selector(onClose:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:close];
+
+    UIButton *copy = [UIButton buttonWithType:UIButtonTypeSystem];
+    [copy setTitle:@"复制日志" forState:UIControlStateNormal];
+    [copy setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    copy.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    copy.backgroundColor = [UIColor colorWithRed:0.13 green:0.68 blue:0.40 alpha:1];
+    copy.layer.cornerRadius = 8;
+    copy.tag = 202;
+    [copy addTarget:self action:@selector(onCopy:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:copy];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -708,7 +718,19 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     CGFloat top = 44;
     self.textView.frame = CGRectMake(12, top, b.size.width - 24, b.size.height - top - 64);
     UIButton *close = [self.view viewWithTag:201];
-    close.frame = CGRectMake((b.size.width - 120) / 2.0, b.size.height - 52, 120, 38);
+    UIButton *copy = [self.view viewWithTag:202];
+    CGFloat bw = 124, gap = 12;
+    CGFloat x0 = (b.size.width - bw * 2 - gap) / 2.0;
+    copy.frame = CGRectMake(x0, b.size.height - 52, bw, 38);
+    close.frame = CGRectMake(x0 + bw + gap, b.size.height - 52, bw, 38);
+}
+
+- (void)onCopy:(UIButton *)sender {
+    [UIPasteboard generalPasteboard].string = self.logText.length ? self.logText : @"暂无日志";
+    [sender setTitle:@"已复制" forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [sender setTitle:@"复制日志" forState:UIControlStateNormal];
+    });
 }
 
 - (void)onClose:(UIButton *)sender {

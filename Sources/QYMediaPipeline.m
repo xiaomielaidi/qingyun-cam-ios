@@ -45,6 +45,7 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     BOOL _loggedFirstVideoReplace;
     BOOL _loggedFirstVideoConvert;
     BOOL _loggedFirstAudioReplace;
+    BOOL _loggedTransferFail;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
@@ -58,6 +59,32 @@ static NSData *QYStripH264StartCode(NSData *data) {
     else if (data.length >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1) off = 3;
     if (off == 0) return data;
     return [data subdataWithRange:NSMakeRange(off, data.length - off)];
+}
+
+static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRef outBuffer) {
+    if (!original || !outBuffer) return;
+    CFArrayRef srcArr = CMSampleBufferGetSampleAttachmentsArray(original, false);
+    if (!srcArr || CFArrayGetCount(srcArr) == 0) return;
+    CFArrayRef dstArr = CMSampleBufferGetSampleAttachmentsArray(outBuffer, true);
+    if (!dstArr || CFArrayGetCount(dstArr) == 0) return;
+    CFDictionaryRef src = (CFDictionaryRef)CFArrayGetValueAtIndex(srcArr, 0);
+    CFMutableDictionaryRef dst = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(dstArr, 0);
+    if (!src || !dst) return;
+    CFIndex n = CFDictionaryGetCount(src);
+    if (n <= 0) return;
+    const void **keys = (const void **)calloc((size_t)n, sizeof(void *));
+    const void **vals = (const void **)calloc((size_t)n, sizeof(void *));
+    if (!keys || !vals) {
+        if (keys) free(keys);
+        if (vals) free(vals);
+        return;
+    }
+    CFDictionaryGetKeysAndValues(src, keys, vals);
+    for (CFIndex i = 0; i < n; i++) {
+        CFDictionarySetValue(dst, keys[i], vals[i]);
+    }
+    free(keys);
+    free(vals);
 }
 
 @implementation QYMediaPipeline
@@ -305,65 +332,36 @@ static NSData *QYStripH264StartCode(NSData *data) {
     }
     CVPixelBufferRelease(src);
 
-    CVPixelBufferRef dst = work;
-    BOOL needTransfer = (dstFormat != kCVPixelFormatType_32BGRA);
-    if (needTransfer) {
-        dst = [self copyPixelBufferForFormat:dstFormat width:dstWidth height:dstHeight];
-        if (!dst) { CVPixelBufferRelease(work); return NULL; }
-        if (!_pixelTransferSession) {
-            OSStatus ts = VTPixelTransferSessionCreate(kCFAllocatorDefault, &_pixelTransferSession);
-            if (ts != noErr) {
-                QYLog(@"VTPixelTransferSessionCreate failed: %d", (int)ts);
-                _pixelTransferSession = NULL;
-            }
+    if (!_pixelTransferSession) {
+        OSStatus ts = VTPixelTransferSessionCreate(kCFAllocatorDefault, &_pixelTransferSession);
+        if (ts != noErr) {
+            QYLog(@"VTPixelTransferSessionCreate failed: %d", (int)ts);
+            _pixelTransferSession = NULL;
         }
-        if (_pixelTransferSession) {
-            OSStatus ts = VTPixelTransferSessionTransferImage(_pixelTransferSession, work, dst);
-            if (ts != noErr) {
-                QYLog(@"VTPixelTransferSessionTransferImage failed: %d (format=%u %zux%zu)", (int)ts, dstFormat, dstWidth, dstHeight);
-                CVPixelBufferRelease(work);
-                CVPixelBufferRelease(dst);
-                return NULL;
-            }
-        } else {
-            CVPixelBufferRelease(work);
-            CVPixelBufferRelease(dst);
-            return NULL;
-        }
+    }
+    if (!_pixelTransferSession) {
         CVPixelBufferRelease(work);
+        return NULL;
+    }
+    // Write converted BGRA frame directly into the original camera pixel buffer.
+    // Returning NULL makes the proxy pass the original CMSampleBuffer through unchanged,
+    // preserving its format description extensions and sample attachments (camera intrinsics etc).
+    OSStatus ts = VTPixelTransferSessionTransferImage(_pixelTransferSession, work, origImage);
+    CVPixelBufferRelease(work);
+    if (ts != noErr) {
+        if (!_loggedTransferFail) {
+            _loggedTransferFail = YES;
+            QYLog(@"VTPixelTransferSessionTransferImage failed: %d (dst format=%u %zux%zu)", (int)ts, dstFormat, dstWidth, dstHeight);
+        }
+        return NULL;
     }
     if (!_loggedFirstVideoReplace) {
         _loggedFirstVideoReplace = YES;
-        QYLog(@"first video replacement frame: dstFormat=%u %zux%zu (work BGRA -> %@)", dstFormat, dstWidth, dstHeight, needTransfer ? @"VTPixelTransfer" : @"direct");
+        QYLog(@"first video replacement frame: in-place orig format=%u %zux%zu (BGRA work -> VTPixelTransfer, original sample buffer kept)", dstFormat, dstWidth, dstHeight);
     }
-
-    CMVideoFormatDescriptionRef fmtDesc = NULL;
-    OSStatus st = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, dst, &fmtDesc);
-    if (st != noErr || !fmtDesc) {
-        CVPixelBufferRelease(dst);
-        return NULL;
-    }
-
-    CMSampleTimingInfo timing;
-    memset(&timing, 0, sizeof(timing));
-    timing.duration = CMSampleBufferGetDuration(original);
-    if (CMTIME_IS_INVALID(timing.duration) || CMTIME_IS_INDEFINITE(timing.duration) ||
-        CMTIME_COMPARE_INLINE(timing.duration, <=, kCMTimeZero)) {
-        timing.duration = CMTimeMake(1, 30);
-    }
-    timing.presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(original);
-    if (CMTIME_IS_INVALID(timing.presentationTimeStamp)) {
-        timing.presentationTimeStamp = CMTimeMakeWithSeconds(CACurrentMediaTime(), 600);
-    }
-    timing.decodeTimeStamp = kCMTimeInvalid;
-
-    CMSampleBufferRef outBuffer = NULL;
-    st = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, dst, fmtDesc, &timing, &outBuffer);
-    CFRelease(fmtDesc);
-    CVPixelBufferRelease(dst);
-    if (st != noErr) return NULL;
-    return outBuffer;
+    return NULL;
 }
+
 
 - (CMSampleBufferRef)newDisplaySampleBufferFromLatestVideo CF_RETURNS_RETAINED {
     CVPixelBufferRef pb = [self copyLatestVideoBuffer];
@@ -495,6 +493,7 @@ static NSData *QYStripH264StartCode(NSData *data) {
     st = CMSampleBufferCreateReady(kCFAllocatorDefault, block, fmt, numSamples, 1, &timing, 1, &sampleSize, &outBuffer);
     CFRelease(block);
     if (st != noErr) return NULL;
+    QYCopySampleAttachments(original, outBuffer);
     if (!_loggedFirstAudioReplace) {
         _loggedFirstAudioReplace = YES;
         QYLog(@"first audio replacement frame: numSamples=%zu rate=%.0f ch=%u %@", numSamples, destRate, (unsigned)channels, isFloat ? @"float32" : @"int16");
