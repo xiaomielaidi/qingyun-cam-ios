@@ -104,7 +104,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     [self.view addSubview:self.panel];
 
     self.titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.titleLabel.text = @"箐云推流插件";
+    self.titleLabel.text = @"清风推流插件";
     self.titleLabel.textColor = [UIColor whiteColor];
     self.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     [self.panel addSubview:self.titleLabel];
