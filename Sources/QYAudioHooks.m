@@ -451,23 +451,31 @@ static int QYPatchImageForTargets(const struct mach_header *mh, const QYRebindTa
                 BOOL isConst = (strncmp(seg->segname, "__DATA_CONST", 12) == 0);
                 uintptr_t pstart = start & ~(uintptr_t)(page - 1);
                 size_t plen = (start + sec->size) - pstart;
+                if (plen == 0) plen = page;
+                BOOL madeWritable = NO;
                 if (isConst) {
-                    vm_protect(mach_task_self(), (vm_address_t)pstart, (vm_size_t)plen, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                    if (mprotect((void *)pstart, plen, PROT_READ | PROT_WRITE) == 0) {
+                        madeWritable = YES;
+                    }
+                } else {
+                    madeWritable = YES;
                 }
-                for (size_t off = 0; off + sizeof(uintptr_t) <= sec->size; off += sizeof(uintptr_t)) {
-                    uintptr_t cur = 0;
-                    memcpy(&cur, (const void *)(start + off), sizeof(uintptr_t));
-                    for (size_t t = 0; t < targetCount; t++) {
-                        if (cur == (uintptr_t)targets[t].original) {
-                            uintptr_t repl = (uintptr_t)targets[t].replacement;
-                            memcpy((void *)(start + off), &repl, sizeof(uintptr_t));
-                            total++;
-                            break;
+                if (madeWritable) {
+                    for (size_t off = 0; off + sizeof(uintptr_t) <= sec->size; off += sizeof(uintptr_t)) {
+                        uintptr_t cur = 0;
+                        memcpy(&cur, (const void *)(start + off), sizeof(uintptr_t));
+                        for (size_t t = 0; t < targetCount; t++) {
+                            if (cur == (uintptr_t)targets[t].original) {
+                                uintptr_t repl = (uintptr_t)targets[t].replacement;
+                                memcpy((void *)(start + off), &repl, sizeof(uintptr_t));
+                                total++;
+                                break;
+                            }
                         }
                     }
                 }
-                if (isConst) {
-                    vm_protect(mach_task_self(), (vm_address_t)pstart, (vm_size_t)plen, FALSE, VM_PROT_READ);
+                if (isConst && madeWritable) {
+                    mprotect((void *)pstart, plen, PROT_READ);
                 }
             }
         }
@@ -514,9 +522,6 @@ static BOOL QYImageShouldInterpose(const struct mach_header *mh) {
             if (!name) return NO;
             if (strstr(name, "QingyunCam") != NULL) return NO;
             if (strstr(name, ".app/") != NULL) return YES;
-            if (strstr(name, "AudioToolbox") != NULL) return YES;
-            if (strstr(name, "AVFAudio") != NULL) return YES;
-            if (strstr(name, "AVFoundation") != NULL) return YES;
             return NO;
         }
     }
