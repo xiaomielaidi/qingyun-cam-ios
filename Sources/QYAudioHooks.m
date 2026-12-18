@@ -406,6 +406,42 @@ static OSStatus QY_AudioUnitAddRenderNotify(AudioUnit inUnit, AURenderCallback i
     return gOrigAudioUnitAddRenderNotify ? gOrigAudioUnitAddRenderNotify(inUnit, inCallback, inRefCon) : -50;
 }
 
+#pragma mark - Interposition self-test
+
+static pid_t (*gOrigGetPid)(void) = NULL;
+static volatile int gQYGetPidTestHits = 0;
+static pid_t QY_TestGetPid(void) {
+    gQYGetPidTestHits++;
+    return gOrigGetPid ? gOrigGetPid() : -1;
+}
+
+static void *(*gOrigAutoreleasePoolPush)(void) = NULL;
+static volatile int gQYAutoreleaseHits = 0;
+static void *QY_AutoreleasePoolPush(void) {
+    if (gQYAutoreleaseHits < 5) QYLog(@"TEST app-image interpose objc_autoreleasePoolPush hit #%d", gQYAutoreleaseHits + 1);
+    gQYAutoreleaseHits++;
+    return gOrigAutoreleasePoolPush ? gOrigAutoreleasePoolPush() : NULL;
+}
+
+static void QYRunInterposeSelfTest(void) {
+    gOrigGetPid = (pid_t (*)(void))dlsym(RTLD_DEFAULT, "getpid");
+    if (!gOrigGetPid || !gQYInterposeFn) {
+        QYLog(@"interpose self-test skipped: getpid=%p fn=%p", (void *)gOrigGetPid, (void *)gQYInterposeFn);
+        return;
+    }
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (!dladdr((const void *)&QYRunInterposeSelfTest, &info) || !info.dli_fbase) {
+        QYLog(@"interpose self-test dladdr failed");
+        return;
+    }
+    QYInterposeTuple tuple = { (const void *)QY_TestGetPid, (const void *)gOrigGetPid };
+    int before = gQYGetPidTestHits;
+    gQYInterposeFn((const struct mach_header *)info.dli_fbase, &tuple, 1);
+    pid_t p = getpid();
+    QYLog(@"interpose self-test: hits %d->%d pid=%d", before, gQYGetPidTestHits, (int)p);
+}
+
 #pragma mark - Image interposition
 
 typedef struct {
@@ -415,7 +451,7 @@ typedef struct {
 
 typedef void (*QYDyldDynamicInterposeFn)(const struct mach_header *, const QYInterposeTuple *, size_t);
 
-static QYInterposeTuple gQYInterposeTuples[12];
+static QYInterposeTuple gQYInterposeTuples[16];
 static size_t gQYInterposeTupleCount = 0;
 static QYDyldDynamicInterposeFn gQYInterposeFn = NULL;
 static const struct mach_header *gQYInterposedImages[256];
@@ -486,15 +522,18 @@ static void QYInstallAudioInterpose(void) {
         gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)gOrigAudioQueueNewInput;
         gQYInterposeTupleCount++;
     }
-#define QY_ADD_TUPLE(orig, repl) do { if ((orig) != NULL && gQYInterposeTupleCount < 12) { gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)(repl); gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)(orig); gQYInterposeTupleCount++; } } while (0)
+#define QY_ADD_TUPLE(orig, repl) do { if ((orig) != NULL && gQYInterposeTupleCount < 16) { gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)(repl); gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)(orig); gQYInterposeTupleCount++; } } while (0)
     QY_ADD_TUPLE(gOrigAudioComponentInstanceNew, QY_AudioComponentInstanceNew);
     QY_ADD_TUPLE(gOrigAudioOutputUnitStart, QY_AudioOutputUnitStart);
     QY_ADD_TUPLE(gOrigAudioUnitSetProperty, QY_AudioUnitSetProperty);
     QY_ADD_TUPLE(gOrigAudioQueueStart, QY_AudioQueueStart);
     QY_ADD_TUPLE(gOrigAudioUnitAddRenderNotify, QY_AudioUnitAddRenderNotify);
     QY_ADD_TUPLE(gOrigCMSampleBufferGetImageBuffer, QY_CMSampleBufferGetImageBuffer);
+    gOrigAutoreleasePoolPush = (void *(*)(void))dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
+    QY_ADD_TUPLE(gOrigAutoreleasePoolPush, QY_AutoreleasePoolPush);
 #undef QY_ADD_TUPLE
     if (gQYInterposeTupleCount == 0) return;
+    QYRunInterposeSelfTest();
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         QYInterposeImage(_dyld_get_image_header(i));
@@ -531,11 +570,11 @@ void QYInstallAudioHooks(void) {
         }
 
         void *audioToolbox = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY);
-        void *ath = audioToolbox ? audioToolbox : RTLD_DEFAULT;
+        void *ath = RTLD_DEFAULT;
         gOrigAudioUnitRender = (OSStatus (*)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *))dlsym(ath, "AudioUnitRender");
-        if (!gOrigAudioUnitRender) gOrigAudioUnitRender = (OSStatus (*)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *))dlsym(RTLD_DEFAULT, "AudioUnitRender");
+        if (!gOrigAudioUnitRender) gOrigAudioUnitRender = (OSStatus (*)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *))dlsym(audioToolbox ? audioToolbox : RTLD_DEFAULT, "AudioUnitRender");
         gOrigAudioQueueNewInput = (OSStatus (*)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *))dlsym(ath, "AudioQueueNewInput");
-        if (!gOrigAudioQueueNewInput) gOrigAudioQueueNewInput = (OSStatus (*)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *))dlsym(RTLD_DEFAULT, "AudioQueueNewInput");
+        if (!gOrigAudioQueueNewInput) gOrigAudioQueueNewInput = (OSStatus (*)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *))dlsym(audioToolbox ? audioToolbox : RTLD_DEFAULT, "AudioQueueNewInput");
         gOrigAudioComponentInstanceNew = (OSStatus (*)(AudioComponent, AudioComponentInstance *))dlsym(ath, "AudioComponentInstanceNew");
         gOrigAudioOutputUnitStart = (OSStatus (*)(AudioUnit))dlsym(ath, "AudioOutputUnitStart");
         gOrigAudioUnitSetProperty = (OSStatus (*)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32))dlsym(ath, "AudioUnitSetProperty");
