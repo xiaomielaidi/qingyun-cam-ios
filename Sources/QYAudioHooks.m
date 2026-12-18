@@ -77,7 +77,7 @@ static void QYMixAVAudioBuffer(AVAudioPCMBuffer *buffer) {
             }
         }
     } else {
-        float **planes = buffer.floatChannelData;
+        float *const *planes = buffer.floatChannelData;
         if (!planes) { free(obs); return; }
         for (UInt32 ch = 0; ch < channels; ch++) {
             float *p = planes[ch];
@@ -406,6 +406,21 @@ static OSStatus QY_AudioUnitAddRenderNotify(AudioUnit inUnit, AURenderCallback i
     return gOrigAudioUnitAddRenderNotify ? gOrigAudioUnitAddRenderNotify(inUnit, inCallback, inRefCon) : -50;
 }
 
+#pragma mark - Image interposition
+
+typedef struct {
+    const void *replacement;
+    const void *replacee;
+} QYInterposeTuple;
+
+typedef void (*QYDyldDynamicInterposeFn)(const struct mach_header *, const QYInterposeTuple *, size_t);
+
+static QYInterposeTuple gQYInterposeTuples[16];
+static size_t gQYInterposeTupleCount = 0;
+static QYDyldDynamicInterposeFn gQYInterposeFn = NULL;
+static const struct mach_header *gQYInterposedImages[256];
+static int gQYInterposedImageCount = 0;
+
 #pragma mark - Interposition self-test
 
 static pid_t (*gOrigGetPid)(void) = NULL;
@@ -442,20 +457,6 @@ static void QYRunInterposeSelfTest(void) {
     QYLog(@"interpose self-test: hits %d->%d pid=%d", before, gQYGetPidTestHits, (int)p);
 }
 
-#pragma mark - Image interposition
-
-typedef struct {
-    const void *replacement;
-    const void *replacee;
-} QYInterposeTuple;
-
-typedef void (*QYDyldDynamicInterposeFn)(const struct mach_header *, const QYInterposeTuple *, size_t);
-
-static QYInterposeTuple gQYInterposeTuples[16];
-static size_t gQYInterposeTupleCount = 0;
-static QYDyldDynamicInterposeFn gQYInterposeFn = NULL;
-static const struct mach_header *gQYInterposedImages[256];
-static int gQYInterposedImageCount = 0;
 
 static BOOL QYImageShouldInterpose(const struct mach_header *mh) {
     if (!mh) return NO;
