@@ -361,7 +361,14 @@ static OSStatus (*gOrigAudioComponentInstanceNew)(AudioComponent, AudioComponent
 static OSStatus (*gOrigAudioOutputUnitStart)(AudioUnit) = NULL;
 static OSStatus (*gOrigAudioUnitSetProperty)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32) = NULL;
 static OSStatus (*gOrigAudioQueueStart)(AudioQueueRef, const AudioTimeStamp *) = NULL;
+static CMSampleBufferRef (*gOrigCMSampleBufferGetImageBuffer)(CMSampleBufferRef) = NULL;
 static OSStatus (*gOrigAudioUnitAddRenderNotify)(AudioUnit, AURenderCallback, void *) = NULL;
+
+static CMSampleBufferRef QY_CMSampleBufferGetImageBuffer(CMSampleBufferRef sbuf) {
+    static int count = 0;
+    if (count++ < 3) QYLog(@"TEST interpose CMSampleBufferGetImageBuffer called #%d", count);
+    return gOrigCMSampleBufferGetImageBuffer ? gOrigCMSampleBufferGetImageBuffer(sbuf) : NULL;
+}
 
 static OSStatus QY_AudioComponentInstanceNew(AudioComponent inComponent, AudioComponentInstance *outInstance) {
     static int count = 0;
@@ -408,7 +415,7 @@ typedef struct {
 
 typedef void (*QYDyldDynamicInterposeFn)(const struct mach_header *, const QYInterposeTuple *, size_t);
 
-static QYInterposeTuple gQYInterposeTuples[8];
+static QYInterposeTuple gQYInterposeTuples[12];
 static size_t gQYInterposeTupleCount = 0;
 static QYDyldDynamicInterposeFn gQYInterposeFn = NULL;
 static const struct mach_header *gQYInterposedImages[256];
@@ -425,7 +432,11 @@ static BOOL QYImageShouldInterpose(const struct mach_header *mh) {
             const char *name = _dyld_get_image_name(i);
             if (!name) return NO;
             if (strstr(name, "QingyunCam") != NULL) return NO;
-            return strstr(name, ".app/") != NULL;
+            if (strstr(name, ".app/") != NULL) return YES;
+            if (strstr(name, "AudioToolbox") != NULL) return YES;
+            if (strstr(name, "AVFAudio") != NULL) return YES;
+            if (strstr(name, "AVFoundation") != NULL) return YES;
+            return NO;
         }
     }
     return NO;
@@ -475,12 +486,13 @@ static void QYInstallAudioInterpose(void) {
         gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)gOrigAudioQueueNewInput;
         gQYInterposeTupleCount++;
     }
-#define QY_ADD_TUPLE(orig, repl) do { if ((orig) != NULL && gQYInterposeTupleCount < 8) { gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)(repl); gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)(orig); gQYInterposeTupleCount++; } } while (0)
+#define QY_ADD_TUPLE(orig, repl) do { if ((orig) != NULL && gQYInterposeTupleCount < 12) { gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)(repl); gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)(orig); gQYInterposeTupleCount++; } } while (0)
     QY_ADD_TUPLE(gOrigAudioComponentInstanceNew, QY_AudioComponentInstanceNew);
     QY_ADD_TUPLE(gOrigAudioOutputUnitStart, QY_AudioOutputUnitStart);
     QY_ADD_TUPLE(gOrigAudioUnitSetProperty, QY_AudioUnitSetProperty);
     QY_ADD_TUPLE(gOrigAudioQueueStart, QY_AudioQueueStart);
     QY_ADD_TUPLE(gOrigAudioUnitAddRenderNotify, QY_AudioUnitAddRenderNotify);
+    QY_ADD_TUPLE(gOrigCMSampleBufferGetImageBuffer, QY_CMSampleBufferGetImageBuffer);
 #undef QY_ADD_TUPLE
     if (gQYInterposeTupleCount == 0) return;
     uint32_t count = _dyld_image_count();
@@ -529,6 +541,9 @@ void QYInstallAudioHooks(void) {
         gOrigAudioUnitSetProperty = (OSStatus (*)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32))dlsym(ath, "AudioUnitSetProperty");
         gOrigAudioQueueStart = (OSStatus (*)(AudioQueueRef, const AudioTimeStamp *))dlsym(ath, "AudioQueueStart");
         gOrigAudioUnitAddRenderNotify = (OSStatus (*)(AudioUnit, AURenderCallback, void *))dlsym(ath, "AudioUnitAddRenderNotify");
+        void *coreMedia = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY);
+        gOrigCMSampleBufferGetImageBuffer = (CMSampleBufferRef (*)(CMSampleBufferRef))dlsym(coreMedia ? coreMedia : RTLD_DEFAULT, "CMSampleBufferGetImageBuffer");
+        if (!gOrigCMSampleBufferGetImageBuffer) gOrigCMSampleBufferGetImageBuffer = (CMSampleBufferRef (*)(CMSampleBufferRef))dlsym(RTLD_DEFAULT, "CMSampleBufferGetImageBuffer");
         QYLog(@"audio detect originals: newUnit=%p startUnit=%p setProp=%p qStart=%p addNotify=%p", (void*)gOrigAudioComponentInstanceNew, (void*)gOrigAudioOutputUnitStart, (void*)gOrigAudioUnitSetProperty, (void*)gOrigAudioQueueStart, (void*)gOrigAudioUnitAddRenderNotify);
         QYLog(@"audio hook originals: AudioUnitRender=%p AudioQueueNewInput=%p", (void *)gOrigAudioUnitRender, (void *)gOrigAudioQueueNewInput);
         QYInstallAudioInterpose();
