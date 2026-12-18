@@ -50,6 +50,8 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 @property (nonatomic, strong) UIButton *closeButton;
 @property (nonatomic, strong) UIButton *startButton;
 @property (nonatomic, strong) UIButton *logButton;
+@property (nonatomic, strong) UISlider *micMixSlider;
+@property (nonatomic, strong) UILabel *micMixValueLabel;
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) UIButton *localVideoButton;
 @property (nonatomic, strong) UIButton *clearLocalVideoButton;
@@ -118,7 +120,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 
     self.statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.statusLabel.textColor = [UIColor colorWithWhite:0.86 alpha:1];
-    self.statusLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    self.statusLabel.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightRegular];
     self.statusLabel.numberOfLines = 0;
     self.statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
     self.statusLabel.text = @"正在初始化…";
@@ -174,6 +176,26 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.micSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
     [self.micSwitch addTarget:self action:@selector(onMicSwitch:) forControlEvents:UIControlEventValueChanged];
     [self.panel addSubview:self.micSwitch];
+
+    UILabel *micMixLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    micMixLabel.tag = 107;
+    micMixLabel.text = @"原麦混入";
+    micMixLabel.textColor = [UIColor whiteColor];
+    micMixLabel.font = [UIFont systemFontOfSize:12];
+    [self.panel addSubview:micMixLabel];
+
+    self.micMixSlider = [[UISlider alloc] initWithFrame:CGRectZero];
+    self.micMixSlider.minimumValue = 0.0;
+    self.micMixSlider.maximumValue = 1.0;
+    self.micMixSlider.value = 0.1;
+    [self.micMixSlider addTarget:self action:@selector(onMicMixSlider:) forControlEvents:UIControlEventValueChanged];
+    [self.panel addSubview:self.micMixSlider];
+
+    self.micMixValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.micMixValueLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1];
+    self.micMixValueLabel.font = [UIFont systemFontOfSize:11];
+    self.micMixValueLabel.text = @"10%";
+    [self.panel addSubview:self.micMixValueLabel];
 
     self.localVideoButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.localVideoButton setTitle:@"选择本地视频" forState:UIControlStateNormal];
@@ -340,42 +362,46 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     CGFloat panelH = MIN(642.0, b.size.height - 16.0);
     self.panel.frame = CGRectMake((b.size.width - panelW) / 2.0, (b.size.height - panelH) / 2.0, panelW, panelH);
 
-    CGFloat x = 16, y = 12, w = panelW - 32;
+    CGFloat x = 16, y = 8, w = panelW - 32;
     self.titleLabel.frame = CGRectMake(x, y, w - 64, 22);
-    self.logButton.frame = CGRectMake(x + w - 56, y - 2, 56, 27); y += 29;
-    self.statusLabel.frame = CGRectMake(x, y, w, 88); y += 93;
-    self.startButton.frame = CGRectMake(x, y, w, 38); y += 45;
-    self.transportControl.frame = CGRectMake(x, y, w, 32); y += 38;
-    self.hostField.frame = CGRectMake(x, y, w, 34); y += 39;
+    self.logButton.frame = CGRectMake(x + w - 56, y - 1, 56, 26); y += 27;
+    self.statusLabel.frame = CGRectMake(x, y, w, 80); y += 85;
+    self.startButton.frame = CGRectMake(x, y, w, 38); y += 42;
+    self.transportControl.frame = CGRectMake(x, y, w, 32); y += 36;
+    self.hostField.frame = CGRectMake(x, y, w, 34); y += 37;
     self.localVideoButton.frame = CGRectMake(x, y, 108, 30);
     self.clearLocalVideoButton.frame = CGRectMake(x + 112, y, 48, 30);
-    self.localVideoLabel.frame = CGRectMake(x + 166, y, w - 166, 30); y += 36;
+    self.localVideoLabel.frame = CGRectMake(x + 166, y, w - 166, 30); y += 34;
     self.localDisplayControl.frame = CGRectMake(x, y, 142, 30);
     UILabel *localLoopLabel = (UILabel *)[self.panel viewWithTag:106];
     localLoopLabel.frame = CGRectMake(x + 152, y, 90, 30);
-    self.localLoopSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 35;
+    self.localLoopSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 33;
     UILabel *enableLabel = (UILabel *)[self.panel viewWithTag:101];
     UILabel *micLabel = (UILabel *)[self.panel viewWithTag:102];
     UILabel *mirrorLabel = (UILabel *)[self.panel viewWithTag:103];
     UILabel *blendLabel = (UILabel *)[self.panel viewWithTag:104];
     UILabel *periodicLabel = (UILabel *)[self.panel viewWithTag:105];
+    UILabel *micMixLabel = (UILabel *)[self.panel viewWithTag:107];
     enableLabel.frame = CGRectMake(x, y, 140, 30);
-    self.enableSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 35;
+    self.enableSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 33;
     micLabel.frame = CGRectMake(x, y, 140, 30);
-    self.micSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 35;
+    self.micSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
+    micMixLabel.frame = CGRectMake(x, y, 76, 28);
+    self.micMixSlider.frame = CGRectMake(x + 80, y + 1, w - 80 - 44, 26);
+    self.micMixValueLabel.frame = CGRectMake(x + w - 40, y, 40, 28); y += 31;
     mirrorLabel.frame = CGRectMake(x, y, 100, 30);
     self.mirrorSwitch.frame = CGRectMake(x + 100, y - 1, 51, 31);
-    self.rotationButton.frame = CGRectMake(x + w - 96, y, 96, 30); y += 35;
+    self.rotationButton.frame = CGRectMake(x + w - 96, y, 96, 30); y += 33;
     blendLabel.frame = CGRectMake(x, y, 100, 30);
     self.blendSwitch.frame = CGRectMake(x + 100, y - 1, 51, 31);
     self.blendValueLabel.frame = CGRectMake(x + w - 40, y, 40, 30);
-    self.blendSlider.frame = CGRectMake(x + 158, y + 2, w - 158 - 44, 26); y += 35;
+    self.blendSlider.frame = CGRectMake(x + 158, y + 2, w - 158 - 44, 26); y += 33;
     periodicLabel.frame = CGRectMake(x, y, 130, 30);
-    self.periodicSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 33;
+    self.periodicSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
     self.periodicIntervalButton.frame = CGRectMake(x, y, 112, 30);
-    self.periodicDurationControl.frame = CGRectMake(x + 118, y, w - 118, 30); y += 34;
-    self.periodicHintLabel.frame = CGRectMake(x, y, w, 18); y += 23;
-    self.hintLabel.frame = CGRectMake(x, y, w, 30); y += 32;
+    self.periodicDurationControl.frame = CGRectMake(x + 118, y, w - 118, 30); y += 32;
+    self.periodicHintLabel.frame = CGRectMake(x, y, w, 18); y += 21;
+    self.hintLabel.frame = CGRectMake(x, y, w, 28); y += 30;
     CGFloat bw = (w - 10) / 2.0;
     self.applyButton.frame = CGRectMake(x, y, bw, 34);
     self.closeButton.frame = CGRectMake(x + bw + 10, y, bw, 34);
@@ -399,6 +425,8 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.localVideoLabel.text = cfg.localVideoPath.length ? cfg.localVideoPath.lastPathComponent : @"未选择本地视频";
     self.localDisplayControl.selectedSegmentIndex = (cfg.localDisplayMode == 1) ? 1 : 0;
     self.localLoopSwitch.on = cfg.localLoop;
+    self.micMixSlider.value = (float)cfg.micMixVolume;
+    self.micMixValueLabel.text = [NSString stringWithFormat:@"%.0f%%", cfg.micMixVolume * 100.0];
     NSString *intervalText = QYFormatPeriodicInterval(cfg.periodicInterval);
     [self.periodicIntervalButton setTitle:intervalText forState:UIControlStateNormal];
     NSInteger durIdx = MAX(1, MIN(3, cfg.periodicDuration)) - 1;
@@ -438,6 +466,10 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     if (self.blendSwitch.on != cfg.blendEnabled) self.blendSwitch.on = cfg.blendEnabled;
     if (self.periodicSwitch.on != cfg.periodicCamera) self.periodicSwitch.on = cfg.periodicCamera;
     if (self.localLoopSwitch.on != cfg.localLoop) self.localLoopSwitch.on = cfg.localLoop;
+    if (!self.micMixSlider.isTracking && fabs(self.micMixSlider.value - cfg.micMixVolume) > 0.005) {
+        self.micMixSlider.value = (float)cfg.micMixVolume;
+        self.micMixValueLabel.text = [NSString stringWithFormat:@"%.0f%%", cfg.micMixVolume * 100.0];
+    }
 }
 
 #pragma mark - Actions
@@ -498,6 +530,13 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 
 - (void)onMicSwitch:(UISwitch *)sw {
     [[QYController shared] setMicEnabled:sw.on];
+}
+
+- (void)onMicMixSlider:(UISlider *)slider {
+    QYConfig *cfg = [QYConfig shared];
+    cfg.micMixVolume = slider.value;
+    self.micMixValueLabel.text = [NSString stringWithFormat:@"%.0f%%", slider.value * 100.0];
+    [cfg save];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {

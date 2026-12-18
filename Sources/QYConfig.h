@@ -28,6 +28,7 @@ extern NSString *const QYConfigChangedNotification;
 @property (nonatomic, assign) BOOL localLoop;        // loop local video (default YES)
 @property (nonatomic, assign) NSInteger audioMode;   // 0=外放试听, 1=内录（预留）
 @property (nonatomic, assign) BOOL audioFollowVideo; // 声音跟随画面（预留）
+@property (nonatomic, assign) double micMixVolume;    // 原麦克风混入音量 0..1（默认约0.1）
 
 + (instancetype)shared;
 

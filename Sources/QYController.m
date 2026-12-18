@@ -29,6 +29,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     BOOL _loggedFirstUSBPacket;
     BOOL _loggedFirstUSBFrame;
     BOOL _loggedFirstUSBAudio;
+    BOOL _loggedFirstAudioHook;
 }
 - (void)startUSBServers;
 - (void)stopUSBServers;
@@ -130,6 +131,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     QYConfig *cfg = [QYConfig shared];
     if (cfg.enabled == enabled) return;
     cfg.enabled = enabled;
+    QYLog(@"replacement %@", enabled ? @"ON" : @"OFF");
     if (enabled) {
         [[QYMediaPipeline shared] resetAudio];
     }
@@ -144,6 +146,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     QYConfig *cfg = [QYConfig shared];
     if (cfg.micEnabled == enabled) return;
     cfg.micEnabled = enabled;
+    QYLog(@"mic replacement %@ (micMix=%.0f%%)", enabled ? @"ON" : @"OFF", cfg.micMixVolume * 100.0);
     [cfg save];
 }
 
@@ -392,8 +395,12 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 
 - (CMSampleBufferRef)newAudioSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED {
     QYConfig *cfg = [QYConfig shared];
-    if (!cfg.enabled || !cfg.micEnabled) return NULL;
     QYMediaPipeline *pipeline = [QYMediaPipeline shared];
+    if (!_loggedFirstAudioHook) {
+        _loggedFirstAudioHook = YES;
+        QYLog(@"audio hook first call: enabled=%d mic=%d audioReady=%d (%@)", cfg.enabled, cfg.micEnabled, [pipeline audioReady], [pipeline audioInfoString]);
+    }
+    if (!cfg.enabled || !cfg.micEnabled) return NULL;
     if (![pipeline audioReady]) return NULL;
     return [pipeline newAudioSampleBufferForOriginal:original];
 }

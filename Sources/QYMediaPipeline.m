@@ -45,6 +45,7 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     BOOL _loggedFirstVideoReplace;
     BOOL _loggedFirstVideoConvert;
     BOOL _loggedFirstAudioReplace;
+    BOOL _loggedFirstAudioFormat;
     BOOL _loggedTransferFail;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
@@ -389,9 +390,23 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(original);
     if (!fmt) return NULL;
     const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription((CMAudioFormatDescriptionRef)fmt);
-    if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM) return NULL;
+    if (!asbd || asbd->mFormatID != kAudioFormatLinearPCM) {
+        if (!_loggedFirstAudioFormat) {
+            _loggedFirstAudioFormat = YES;
+            QYLog(@"audio substitute: unavailable or non-LPCM format");
+        }
+        return NULL;
+    }
 
     size_t numSamples = CMSampleBufferGetNumSamples(original);
+    if (!_loggedFirstAudioFormat) {
+        _loggedFirstAudioFormat = YES;
+        QYLog(@"audio substitute request: fmtID=%u rate=%.0f ch=%u bits=%u flags=0x%x bpf=%u bpp=%u nonInterleaved=%d samples=%zu",
+              (unsigned)asbd->mFormatID, asbd->mSampleRate, (unsigned)asbd->mChannelsPerFrame,
+              (unsigned)asbd->mBitsPerChannel, (unsigned)asbd->mFormatFlags,
+              (unsigned)asbd->mBytesPerFrame, (unsigned)asbd->mBytesPerPacket,
+              (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0, numSamples);
+    }
     if (numSamples == 0 || numSamples > 8192) return NULL;
 
     double destRate = asbd->mSampleRate > 0 ? asbd->mSampleRate : 44100.0;
@@ -434,9 +449,15 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     }
     [_lock unlock];
 
-    if ((asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0) return NULL;
+    if ((asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 && channels > 1) return NULL;
     UInt32 bytesPerFrame = (isFloat ? 4 : 2) * channels;
-    if (asbd->mBytesPerFrame != 0 && asbd->mBytesPerFrame != bytesPerFrame) return NULL;
+    if (asbd->mBytesPerFrame != 0 && asbd->mBytesPerFrame != bytesPerFrame) {
+        if (!_loggedFirstAudioFormat) {
+            _loggedFirstAudioFormat = YES;
+            QYLog(@"audio substitute: bytesPerFrame mismatch %u vs %u", (unsigned)asbd->mBytesPerFrame, (unsigned)bytesPerFrame);
+        }
+        return NULL;
+    }
     NSUInteger outBytes = numSamples * bytesPerFrame;
     NSMutableData *outData = [NSMutableData dataWithLength:outBytes];
     if (!outData) return NULL;
@@ -445,6 +466,22 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     NSUInteger srcCount = sourceChunk.length / sizeof(int16_t);
     if (srcCount == 0) return NULL;
 
+    const void *origMicPtr = NULL;
+    size_t origMicLen = 0;
+    CMBlockBufferRef origMicBlock = CMSampleBufferGetDataBuffer(original);
+    if (origMicBlock) {
+        size_t totalLen = 0;
+        char *dataPtr = NULL;
+        if (CMBlockBufferGetDataPointer(origMicBlock, 0, NULL, &totalLen, &dataPtr) == kCMBlockBufferNoErr) {
+            origMicPtr = dataPtr;
+            origMicLen = totalLen;
+        }
+    }
+    if (origMicLen < outBytes) origMicPtr = NULL;
+    double micGain = [QYConfig shared].micMixVolume;
+    if (micGain < 0.0) micGain = 0.0;
+    if (micGain > 1.0) micGain = 1.0;
+
     for (NSUInteger i = 0; i < numSamples; i++) {
         double pos = oldRemainder + (double)i * step;
         NSUInteger idx = (NSUInteger)floor(pos);
@@ -452,15 +489,25 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         double a = (idx < srcCount) ? (double)srcPtr[idx] : 0.0;
         double b = (idx + 1 < srcCount) ? (double)srcPtr[idx + 1] : a;
         double s = (a + (b - a) * frac) / 32768.0;
-        if (s > 1.0) s = 1.0;
-        if (s < -1.0) s = -1.0;
         for (UInt32 ch = 0; ch < channels; ch++) {
+            double micSample = 0.0;
+            if (origMicPtr && micGain > 0.0) {
+                NSUInteger mi = i * channels + ch;
+                if (isFloat) {
+                    micSample = (double)((const float *)origMicPtr)[mi];
+                } else {
+                    micSample = (double)((const int16_t *)origMicPtr)[mi] / 32768.0;
+                }
+            }
+            double m = s + micSample * micGain;
+            if (m > 1.0) m = 1.0;
+            if (m < -1.0) m = -1.0;
             if (isFloat) {
                 float *dstF = (float *)outPtr;
-                dstF[i * channels + ch] = (float)s;
+                dstF[i * channels + ch] = (float)m;
             } else {
                 int16_t *dstI = (int16_t *)outPtr;
-                long v = lrint(s * 32767.0);
+                long v = lrint(m * 32767.0);
                 if (v > 32767) v = 32767;
                 if (v < -32768) v = -32768;
                 dstI[i * channels + ch] = (int16_t)v;
@@ -496,7 +543,9 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     QYCopySampleAttachments(original, outBuffer);
     if (!_loggedFirstAudioReplace) {
         _loggedFirstAudioReplace = YES;
-        QYLog(@"first audio replacement frame: numSamples=%zu rate=%.0f ch=%u %@", numSamples, destRate, (unsigned)channels, isFloat ? @"float32" : @"int16");
+        QYLog(@"first audio replacement frame: numSamples=%zu rate=%.0f ch=%u %@ micMix=%.0f%% micData=%@",
+              numSamples, destRate, (unsigned)channels, isFloat ? @"float32" : @"int16",
+              micGain * 100.0, origMicPtr ? @"yes" : @"no");
     }
     return outBuffer;
 }
@@ -774,6 +823,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     NSUInteger _generation;
     BOOL _gotResponse;
     BOOL _reconnectScheduled;
+    BOOL _loggedFirstData;
 }
 - (void)beginRequest;
 - (void)scheduleReconnect;
@@ -853,6 +903,10 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
     if (!_running) return;
+    if (!_loggedFirstData) {
+        _loggedFirstData = YES;
+        QYLog(@"HTTP PCM first data: %lu bytes", (unsigned long)data.length);
+    }
     if (_onData) _onData(data);
 }
 
