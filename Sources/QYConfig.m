@@ -41,7 +41,7 @@ static NSString *const kQYKeyMicMixVolume    = @"qy.micMixVolume";
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d registerDefaults:@{
         kQYKeyEnabled       : @NO,
-        kQYKeyMicEnabled    : @NO,
+        kQYKeyMicEnabled    : @YES,
         kQYKeyTransport     : @"auto",
         kQYKeyPcHost        : @"192.168.1.100",
         kQYKeyHlsPort       : @(QY_DEFAULT_HLS_PORT),

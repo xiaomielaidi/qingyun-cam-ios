@@ -165,6 +165,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         [_audioBuffer replaceBytesInRange:NSMakeRange(0, drop) withBytes:NULL length:0];
     }
     [_lock unlock];
+    [[QYAudioMonitor shared] appendPCM:pcm];
 }
 
 - (void)resetAudio {
@@ -548,6 +549,211 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
               micGain * 100.0, origMicPtr ? @"yes" : @"no");
     }
     return outBuffer;
+}
+
+@end
+
+
+#pragma mark - QYAudioMonitor
+
+@interface QYAudioMonitor () {
+    NSLock *_lock;
+    NSMutableData *_pending;
+    dispatch_queue_t _queue;
+    dispatch_source_t _timer;
+    AVAudioEngine *_engine;
+    AVAudioPlayerNode *_player;
+    AVAudioFormat *_format;
+    BOOL _active;
+    BOOL _sessionConfigured;
+    NSString *_prevCategory;
+    NSString *_prevMode;
+    AVAudioSessionCategoryOptions _prevOptions;
+}
+- (void)startOnQueue;
+- (void)stopOnQueue;
+- (void)pump;
+- (void)configureSession;
+- (void)restoreSession;
+@end
+
+@implementation QYAudioMonitor
+
++ (instancetype)shared {
+    static QYAudioMonitor *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[QYAudioMonitor alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = [[NSLock alloc] init];
+        _pending = [NSMutableData data];
+        _queue = dispatch_queue_create("com.qingyun.audiomonitor", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+- (BOOL)isRunning {
+    [_lock lock];
+    BOOL r = _active;
+    [_lock unlock];
+    return r;
+}
+
+- (void)appendPCM:(NSData *)pcm {
+    if (pcm.length == 0) return;
+    [_lock lock];
+    if (!_active) {
+        [_lock unlock];
+        return;
+    }
+    [_pending appendData:pcm];
+    // Keep at most 0.5s of 48k mono s16le to stay close to real time.
+    const NSUInteger maxBytes = 48000;
+    if (_pending.length > maxBytes) {
+        NSUInteger drop = _pending.length - maxBytes;
+        drop -= (drop % 2);
+        if (drop > 0) [_pending replaceBytesInRange:NSMakeRange(0, drop) withBytes:NULL length:0];
+    }
+    [_lock unlock];
+}
+
+- (void)start {
+    dispatch_async(_queue, ^{ [self startOnQueue]; });
+}
+
+- (void)stop {
+    dispatch_async(_queue, ^{ [self stopOnQueue]; });
+}
+
+- (void)configureSession {
+    if (_sessionConfigured) return;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    _prevCategory = session.category;
+    _prevMode = session.mode;
+    _prevOptions = session.categoryOptions;
+    NSError *err = nil;
+    if (![session setCategory:AVAudioSessionCategoryPlayAndRecord
+                  withOptions:AVAudioSessionCategoryOptionDefaultToSpeaker
+                        error:&err]) {
+        QYLog(@"audio monitor setCategory failed: %@", err.localizedDescription);
+    }
+    err = nil;
+    if (![session setActive:YES error:&err]) {
+        QYLog(@"audio monitor setActive failed: %@", err.localizedDescription);
+    }
+    err = nil;
+    if (![session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&err]) {
+        QYLog(@"audio monitor override speaker failed: %@", err.localizedDescription);
+    }
+    _sessionConfigured = YES;
+}
+
+- (void)restoreSession {
+    if (!_sessionConfigured) return;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSError *err = nil;
+    [session overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:&err];
+    if (_prevCategory) {
+        err = nil;
+        if (![session setCategory:_prevCategory withOptions:_prevOptions error:&err]) {
+            QYLog(@"audio monitor restore category failed: %@", err.localizedDescription);
+        }
+    }
+    if (_prevMode) {
+        err = nil;
+        [session setMode:_prevMode error:&err];
+    }
+    _sessionConfigured = NO;
+}
+
+- (void)startOnQueue {
+    if (_active) return;
+    [_lock lock];
+    _active = YES;
+    [_pending setLength:0];
+    [_lock unlock];
+
+    [self configureSession];
+    _format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:1];
+    _engine = [[AVAudioEngine alloc] init];
+    _player = [[AVAudioPlayerNode alloc] init];
+    [_engine attachNode:_player];
+    [_engine connect:_player to:_engine.mainMixerNode format:_format];
+    [_engine prepare];
+    NSError *err = nil;
+    if (![_engine startAndReturnError:&err]) {
+        QYLog(@"audio monitor engine start failed: %@", err.localizedDescription);
+        _engine = nil;
+        _player = nil;
+        _format = nil;
+        [self restoreSession];
+        [_lock lock];
+        _active = NO;
+        [_lock unlock];
+        return;
+    }
+    [_player play];
+    _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 0), 10 * NSEC_PER_MSEC, 2 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(_timer, ^{ [weakSelf pump]; });
+    dispatch_resume(_timer);
+    QYLog(@"audio monitor started (speaker playback)");
+}
+
+- (void)stopOnQueue {
+    if (!_active && !_engine) return;
+    [_lock lock];
+    _active = NO;
+    [_pending setLength:0];
+    [_lock unlock];
+    if (_timer) {
+        dispatch_source_cancel(_timer);
+        _timer = nil;
+    }
+    if (_player) {
+        [_player stop];
+        _player = nil;
+    }
+    if (_engine) {
+        [_engine stop];
+        _engine = nil;
+    }
+    _format = nil;
+    [self restoreSession];
+    QYLog(@"audio monitor stopped");
+}
+
+- (void)pump {
+    if (!_active || !_player || !_engine || !_format) return;
+    const NSUInteger frames = 960; // 20ms at 48k
+    const NSUInteger bytes = frames * sizeof(int16_t);
+    for (int guard = 0; guard < 8; guard++) {
+        int16_t samples[960];
+        BOOL got = NO;
+        [_lock lock];
+        if (_pending.length >= bytes) {
+            memcpy(samples, _pending.bytes, bytes);
+            [_pending replaceBytesInRange:NSMakeRange(0, bytes) withBytes:NULL length:0];
+            got = YES;
+        }
+        [_lock unlock];
+        if (!got) break;
+        AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_format frameCapacity:(AVAudioFrameCount)frames];
+        if (!buf) break;
+        buf.frameLength = (AVAudioFrameCount)frames;
+        float *dst = buf.floatChannelData[0];
+        for (NSUInteger i = 0; i < frames; i++) {
+            dst[i] = (float)samples[i] / 32768.0f;
+        }
+        [_player scheduleBuffer:buf completionHandler:nil];
+    }
 }
 
 @end

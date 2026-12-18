@@ -30,6 +30,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     BOOL _loggedFirstUSBFrame;
     BOOL _loggedFirstUSBAudio;
     BOOL _loggedFirstAudioHook;
+    BOOL _appInBackground;
 }
 - (void)startUSBServers;
 - (void)stopUSBServers;
@@ -43,6 +44,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 - (void)handleAudioChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload;
 - (void)handleDecodedVideo:(CVPixelBufferRef)pixelBuffer;
 - (void)setupPreviewLink;
+- (void)updateAudioMonitor;
 @end
 
 @implementation QYController
@@ -95,16 +97,17 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 - (void)start {
     if (_started) return;
     _started = YES;
-    // 原插件安全策略：插件启动时画面替换和内录（麦克风替换）重置为关闭
+    // 启动时画面替换默认关闭；麦克风替换默认打开（开播前可关闭以开启外放试听）
     QYConfig *cfg = [QYConfig shared];
     cfg.enabled = NO;
-    cfg.micEnabled = NO;
+    cfg.micEnabled = YES;
     [cfg save];
-    QYLog(@"QYController start (enabled/mic reset to off)");
+    QYLog(@"QYController start (enabled=off, mic=on default)");
     dispatch_async(dispatch_get_main_queue(), ^{
         [self setupPreviewLink];
         [self updateUSBListeners];
         [self updateSources];
+        [self updateAudioMonitor];
     });
 }
 
@@ -112,7 +115,22 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     dispatch_async(dispatch_get_main_queue(), ^{
         [self updateUSBListeners];
         [self updateSources];
+        [self updateAudioMonitor];
     });
+}
+
+- (void)updateAudioMonitor {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateAudioMonitor]; });
+        return;
+    }
+    QYConfig *cfg = [QYConfig shared];
+    BOOL shouldMonitor = (!cfg.micEnabled) && !_appInBackground;
+    if (shouldMonitor) {
+        [[QYAudioMonitor shared] start];
+    } else {
+        [[QYAudioMonitor shared] stop];
+    }
 }
 
 - (BOOL)isEnabled {
@@ -147,6 +165,10 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     if (cfg.micEnabled == enabled) return;
     cfg.micEnabled = enabled;
     QYLog(@"mic replacement %@ (micMix=%.0f%%)", enabled ? @"ON" : @"OFF", cfg.micMixVolume * 100.0);
+    if (enabled) {
+        // Drop stale buffered PCM collected while monitoring before switching to mic injection.
+        [[QYMediaPipeline shared] resetAudio];
+    }
     [cfg save];
 }
 
@@ -162,6 +184,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     [[QYMediaPipeline shared] resetVideo];
     [self updateUSBListeners];
     [self updateSources];
+    [self updateAudioMonitor];
 }
 
 #pragma mark - USB direct mode
@@ -428,6 +451,8 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 
 - (void)appDidEnterBackground:(NSNotification *)note {
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->_appInBackground = YES;
+        [self updateAudioMonitor];
         [self stopUSBServers];
         self->_usbKey = @"__background__";
         self->_usbStatus = @"后台释放 USB 端口";
@@ -436,10 +461,15 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 
 - (void)appWillEnterForeground:(NSNotification *)note {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (![self->_usbKey isEqualToString:@"__background__"]) return;
+        self->_appInBackground = NO;
+        if (![self->_usbKey isEqualToString:@"__background__"]) {
+            [self updateAudioMonitor];
+            return;
+        }
         self->_usbKey = @"";
         [self updateUSBListeners];
         [self updateSources];
+        [self updateAudioMonitor];
     });
 }
 

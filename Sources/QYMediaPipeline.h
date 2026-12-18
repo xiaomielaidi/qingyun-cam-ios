@@ -31,6 +31,18 @@
 @end
 
 // ---------------------------------------------------------------------------
+// Speaker monitor: plays OBS/PC PCM through the phone speaker when mic
+// replacement is OFF (external monitoring before going live).
+// ---------------------------------------------------------------------------
+@interface QYAudioMonitor : NSObject
++ (instancetype)shared;
+- (void)appendPCM:(NSData *)pcm;
+- (void)start;
+- (void)stop;
+@property (nonatomic, readonly, getter=isRunning) BOOL running;
+@end
+
+// ---------------------------------------------------------------------------
 // LAN video source: pulls HLS from the PC MediaMTX server and extracts frames.
 // ---------------------------------------------------------------------------
 @interface QYHLSVideoSource : NSObject
