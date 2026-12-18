@@ -429,6 +429,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 
 - (void)appWillEnterForeground:(NSNotification *)note {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self->_usbKey isEqualToString:@"__background__"]) return;
         self->_usbKey = @"";
         [self updateUSBListeners];
         [self updateSources];

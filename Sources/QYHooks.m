@@ -170,10 +170,13 @@ __attribute__((constructor)) static void QYPluginInit(void) {
         origSetAudioDelegate = (void (*)(id, SEL, id, dispatch_queue_t))QYSwizzle([AVCaptureAudioDataOutput class],
                   @selector(setSampleBufferDelegate:queue:),
                   (IMP)qySetAudioDelegate);
-        // Preview layer swizzle disabled: original plugin only hooks AVCapture data outputs and adding
-        // sublayers to AVCaptureVideoPreviewLayer can crash the host app on some versions.
-        origPreviewInitWithSession = NULL;
-        origPreviewSetSession = NULL;
+        // Preview layer overlay: cover the real camera preview with the virtual frame.
+        origPreviewInitWithSession = (id (*)(id, SEL, AVCaptureSession *))QYSwizzle([AVCaptureVideoPreviewLayer class],
+                  @selector(initWithSession:),
+                  (IMP)qyPreviewInitWithSession);
+        origPreviewSetSession = (void (*)(id, SEL, AVCaptureSession *))QYSwizzle([AVCaptureVideoPreviewLayer class],
+                  @selector(setSession:),
+                  (IMP)qyPreviewSetSession);
         [[QYController shared] start];
         dispatch_async(dispatch_get_main_queue(), ^{
             [[QYOverlayController shared] show];

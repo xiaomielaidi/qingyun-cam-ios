@@ -216,7 +216,6 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     NSValue *cached = _poolCache[key];
     if (cached) {
         pool = (CVPixelBufferPoolRef)[cached pointerValue];
-        if (pool) CVPixelBufferPoolRetain(pool);
     }
     if (pool == NULL) {
         CVPixelBufferPoolRef newPool = NULL;
@@ -224,11 +223,12 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
             (__bridge CFDictionaryRef)@{(id)kCVPixelBufferPoolMinimumBufferCountKey : @3},
             (__bridge CFDictionaryRef)attrs, &newPool);
         if (cr == kCVReturnSuccess && newPool) {
-            pool = newPool;
+            // Cache owns the +1 reference from CVPixelBufferPoolCreate.
             _poolCache[key] = [NSValue valueWithPointer:newPool];
-            // pool lifetime is tied to _poolCache; do not release here.
+            pool = newPool;
         }
     }
+    if (pool) CVPixelBufferPoolRetain(pool); // local +1 reference for this call
     [_lock unlock];
 
     CVPixelBufferRef pb = NULL;
