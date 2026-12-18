@@ -10,6 +10,8 @@
 #import <string.h>
 #import <stdlib.h>
 #import <math.h>
+#import <unistd.h>
+#import <mach/mach.h>
 
 #pragma mark - Shared helpers
 
@@ -406,22 +408,68 @@ static OSStatus QY_AudioUnitAddRenderNotify(AudioUnit inUnit, AURenderCallback i
     return gOrigAudioUnitAddRenderNotify ? gOrigAudioUnitAddRenderNotify(inUnit, inCallback, inRefCon) : -50;
 }
 
-#pragma mark - Image interposition
+#pragma mark - Image interposition (manual GOT patching)
 
-typedef struct {
-    const void *replacement;
-    const void *replacee;
-} QYInterposeTuple;
-
-typedef void (*QYDyldDynamicInterposeFn)(const struct mach_header *, const QYInterposeTuple *, size_t);
-
-static QYInterposeTuple gQYInterposeTuples[16];
-static size_t gQYInterposeTupleCount = 0;
-static QYDyldDynamicInterposeFn gQYInterposeFn = NULL;
 static const struct mach_header *gQYInterposedImages[256];
 static int gQYInterposedImageCount = 0;
 
-#pragma mark - Interposition self-test
+typedef struct {
+    const char *name;
+    void *original;
+    void *replacement;
+} QYRebindTarget;
+
+static QYRebindTarget gQYRebindTargets[12];
+static size_t gQYRebindTargetCount = 0;
+
+static void QYAddRebindTarget(const char *name, void *orig, void *repl) {
+    if (!orig || !repl) return;
+    if (gQYRebindTargetCount < 12) {
+        gQYRebindTargets[gQYRebindTargetCount].name = name;
+        gQYRebindTargets[gQYRebindTargetCount].original = orig;
+        gQYRebindTargets[gQYRebindTargetCount].replacement = repl;
+        gQYRebindTargetCount++;
+    }
+}
+
+// Patch every 8-byte slot in lazy/non-lazy symbol pointer sections whose value == target.
+static int QYPatchImageForTargets(const struct mach_header *mh, const QYRebindTarget *targets, size_t targetCount) {
+    if (!mh || mh->magic != MH_MAGIC_64 || targetCount == 0) return 0;
+    int total = 0;
+    const uint8_t *base = (const uint8_t *)mh;
+    const struct load_command *lc = (const struct load_command *)(base + sizeof(struct mach_header_64));
+    size_t page = (size_t)getpagesize();
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            const struct section_64 *sec = (const struct section_64 *)(seg + 1);
+            for (uint32_t j = 0; j < seg->nsects; j++, sec++) {
+                uint32_t stype = sec->flags & SECTION_TYPE;
+                if (stype != S_LAZY_SYMBOL_POINTERS && stype != S_NON_LAZY_SYMBOL_POINTERS) continue;
+                if (sec->size == 0) continue;
+                uintptr_t start = (uintptr_t)base + sec->addr;
+                uintptr_t pstart = start & ~(uintptr_t)(page - 1);
+                size_t plen = (start + sec->size) - pstart;
+                vm_protect(mach_task_self(), (vm_address_t)pstart, (vm_size_t)plen, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                for (size_t off = 0; off + sizeof(uintptr_t) <= sec->size; off += sizeof(uintptr_t)) {
+                    uintptr_t cur = 0;
+                    memcpy(&cur, (const void *)(start + off), sizeof(uintptr_t));
+                    for (size_t t = 0; t < targetCount; t++) {
+                        if (cur == (uintptr_t)targets[t].original) {
+                            uintptr_t repl = (uintptr_t)targets[t].replacement;
+                            memcpy((void *)(start + off), &repl, sizeof(uintptr_t));
+                            total++;
+                            break;
+                        }
+                    }
+                }
+                vm_protect(mach_task_self(), (vm_address_t)pstart, (vm_size_t)plen, FALSE, VM_PROT_READ);
+            }
+        }
+        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+    return total;
+}
 
 static pid_t (*gOrigGetPid)(void) = NULL;
 static volatile int gQYGetPidTestHits = 0;
@@ -433,30 +481,29 @@ static pid_t QY_TestGetPid(void) {
 static void *(*gOrigAutoreleasePoolPush)(void) = NULL;
 static volatile int gQYAutoreleaseHits = 0;
 static void *QY_AutoreleasePoolPush(void) {
-    if (gQYAutoreleaseHits < 5) QYLog(@"TEST app-image interpose objc_autoreleasePoolPush hit #%d", gQYAutoreleaseHits + 1);
+    if (gQYAutoreleaseHits < 5) QYLog(@"TEST app-image rebind objc_autoreleasePoolPush hit #%d", gQYAutoreleaseHits + 1);
     gQYAutoreleaseHits++;
     return gOrigAutoreleasePoolPush ? gOrigAutoreleasePoolPush() : NULL;
 }
 
-static void QYRunInterposeSelfTest(void) {
+static void QYRunRebindSelfTest(void) {
     gOrigGetPid = (pid_t (*)(void))dlsym(RTLD_DEFAULT, "getpid");
-    if (!gOrigGetPid || !gQYInterposeFn) {
-        QYLog(@"interpose self-test skipped: getpid=%p fn=%p", (void *)gOrigGetPid, (void *)gQYInterposeFn);
+    if (!gOrigGetPid) {
+        QYLog(@"rebind self-test skipped: getpid unresolved");
         return;
     }
     Dl_info info;
     memset(&info, 0, sizeof(info));
-    if (!dladdr((const void *)&QYRunInterposeSelfTest, &info) || !info.dli_fbase) {
-        QYLog(@"interpose self-test dladdr failed");
+    if (!dladdr((const void *)&QYRunRebindSelfTest, &info) || !info.dli_fbase) {
+        QYLog(@"rebind self-test dladdr failed");
         return;
     }
-    QYInterposeTuple tuple = { (const void *)QY_TestGetPid, (const void *)gOrigGetPid };
+    QYRebindTarget t = { "getpid", (void *)gOrigGetPid, (void *)QY_TestGetPid };
     int before = gQYGetPidTestHits;
-    gQYInterposeFn((const struct mach_header *)info.dli_fbase, &tuple, 1);
+    int patched = QYPatchImageForTargets((const struct mach_header *)info.dli_fbase, &t, 1);
     pid_t p = getpid();
-    QYLog(@"interpose self-test: hits %d->%d pid=%d", before, gQYGetPidTestHits, (int)p);
+    QYLog(@"rebind self-test: patched=%d hits %d->%d pid=%d", patched, before, gQYGetPidTestHits, (int)p);
 }
-
 
 static BOOL QYImageShouldInterpose(const struct mach_header *mh) {
     if (!mh) return NO;
@@ -480,8 +527,8 @@ static BOOL QYImageShouldInterpose(const struct mach_header *mh) {
 }
 
 static void QYInterposeImage(const struct mach_header *mh) {
-    if (!gQYInterposeFn || gQYInterposeTupleCount == 0 || !QYImageShouldInterpose(mh)) return;
-    gQYInterposeFn(mh, gQYInterposeTuples, gQYInterposeTupleCount);
+    if (!QYImageShouldInterpose(mh)) return;
+    int patched = QYPatchImageForTargets(mh, gQYRebindTargets, gQYRebindTargetCount);
     if (gQYInterposedImageCount < 256) {
         gQYInterposedImages[gQYInterposedImageCount++] = mh;
     }
@@ -491,7 +538,7 @@ static void QYInterposeImage(const struct mach_header *mh) {
             const char *name = _dyld_get_image_name(i);
             if (name) {
                 const char *base = strrchr(name, '/');
-                QYLog(@"interposed image: %s", base ? base + 1 : name);
+                QYLog(@"rebound image: %s (patched=%d)", base ? base + 1 : name, patched);
             }
             break;
         }
@@ -503,45 +550,33 @@ static void QYImageAdded(const struct mach_header *mh, intptr_t slide) {
     QYInterposeImage(mh);
 }
 
+static void QYBuildRebindTargets(void) {
+    gQYRebindTargetCount = 0;
+    QYAddRebindTarget("AudioUnitRender", (void *)gOrigAudioUnitRender, (void *)QY_AudioUnitRender);
+    QYAddRebindTarget("AudioUnitSetProperty", (void *)gOrigAudioUnitSetProperty, (void *)QY_AudioUnitSetProperty);
+    QYAddRebindTarget("AudioOutputUnitStart", (void *)gOrigAudioOutputUnitStart, (void *)QY_AudioOutputUnitStart);
+    QYAddRebindTarget("AudioQueueNewInput", (void *)gOrigAudioQueueNewInput, (void *)QY_AudioQueueNewInput);
+    QYAddRebindTarget("AudioQueueStart", (void *)gOrigAudioQueueStart, (void *)QY_AudioQueueStart);
+    QYAddRebindTarget("AudioComponentInstanceNew", (void *)gOrigAudioComponentInstanceNew, (void *)QY_AudioComponentInstanceNew);
+    QYAddRebindTarget("AudioUnitAddRenderNotify", (void *)gOrigAudioUnitAddRenderNotify, (void *)QY_AudioUnitAddRenderNotify);
+    gOrigAutoreleasePoolPush = (void *(*)(void))dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
+    QYAddRebindTarget("objc_autoreleasePoolPush", (void *)gOrigAutoreleasePoolPush, (void *)QY_AutoreleasePoolPush);
+}
+
 static void QYInstallAudioInterpose(void) {
-    void *dyldHandle = dlopen("/usr/lib/libdyld.dylib", RTLD_LAZY);
-    if (!dyldHandle) dyldHandle = dlopen("/usr/lib/system/libdyld.dylib", RTLD_LAZY);
-    gQYInterposeFn = (QYDyldDynamicInterposeFn)dlsym(RTLD_DEFAULT, "dyld_dynamic_interpose");
-    if (!gQYInterposeFn && dyldHandle) gQYInterposeFn = (QYDyldDynamicInterposeFn)dlsym(dyldHandle, "dyld_dynamic_interpose");
-    if (!gQYInterposeFn) {
-        QYLog(@"dyld_dynamic_interpose not available; AudioUnit/AudioQueue hooks disabled");
+    QYBuildRebindTargets();
+    if (gQYRebindTargetCount == 0) {
+        QYLog(@"no rebind targets; audio hooks disabled");
         return;
     }
-    gQYInterposeTupleCount = 0;
-    if (gOrigAudioUnitRender) {
-        gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)QY_AudioUnitRender;
-        gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)gOrigAudioUnitRender;
-        gQYInterposeTupleCount++;
-    }
-    if (gOrigAudioQueueNewInput) {
-        gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)QY_AudioQueueNewInput;
-        gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)gOrigAudioQueueNewInput;
-        gQYInterposeTupleCount++;
-    }
-#define QY_ADD_TUPLE(orig, repl) do { if ((orig) != NULL && gQYInterposeTupleCount < 16) { gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)(repl); gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)(orig); gQYInterposeTupleCount++; } } while (0)
-    QY_ADD_TUPLE(gOrigAudioComponentInstanceNew, QY_AudioComponentInstanceNew);
-    QY_ADD_TUPLE(gOrigAudioOutputUnitStart, QY_AudioOutputUnitStart);
-    QY_ADD_TUPLE(gOrigAudioUnitSetProperty, QY_AudioUnitSetProperty);
-    QY_ADD_TUPLE(gOrigAudioQueueStart, QY_AudioQueueStart);
-    QY_ADD_TUPLE(gOrigAudioUnitAddRenderNotify, QY_AudioUnitAddRenderNotify);
-    QY_ADD_TUPLE(gOrigCMSampleBufferGetImageBuffer, QY_CMSampleBufferGetImageBuffer);
-    gOrigAutoreleasePoolPush = (void *(*)(void))dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
-    QY_ADD_TUPLE(gOrigAutoreleasePoolPush, QY_AutoreleasePoolPush);
-#undef QY_ADD_TUPLE
-    if (gQYInterposeTupleCount == 0) return;
-    QYRunInterposeSelfTest();
+    QYRunRebindSelfTest();
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         QYInterposeImage(_dyld_get_image_header(i));
     }
     _dyld_register_func_for_add_image(QYImageAdded);
-    QYLog(@"audio interpose installed: images=%d tuples=%zu (AudioUnit=%d AudioQueue=%d)",
-          gQYInterposedImageCount, gQYInterposeTupleCount,
+    QYLog(@"audio rebind installed: images=%d targets=%zu (AudioUnit=%d AudioQueue=%d)",
+          gQYInterposedImageCount, gQYRebindTargetCount,
           gOrigAudioUnitRender ? 1 : 0, gOrigAudioQueueNewInput ? 1 : 0);
 }
 
