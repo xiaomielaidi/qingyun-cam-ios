@@ -448,9 +448,12 @@ static int QYPatchImageForTargets(const struct mach_header *mh, const QYRebindTa
                 if (stype != S_LAZY_SYMBOL_POINTERS && stype != S_NON_LAZY_SYMBOL_POINTERS) continue;
                 if (sec->size == 0) continue;
                 uintptr_t start = (uintptr_t)base + sec->addr;
+                BOOL isConst = (strncmp(seg->segname, "__DATA_CONST", 12) == 0);
                 uintptr_t pstart = start & ~(uintptr_t)(page - 1);
                 size_t plen = (start + sec->size) - pstart;
-                vm_protect(mach_task_self(), (vm_address_t)pstart, (vm_size_t)plen, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                if (isConst) {
+                    vm_protect(mach_task_self(), (vm_address_t)pstart, (vm_size_t)plen, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                }
                 for (size_t off = 0; off + sizeof(uintptr_t) <= sec->size; off += sizeof(uintptr_t)) {
                     uintptr_t cur = 0;
                     memcpy(&cur, (const void *)(start + off), sizeof(uintptr_t));
@@ -463,7 +466,9 @@ static int QYPatchImageForTargets(const struct mach_header *mh, const QYRebindTa
                         }
                     }
                 }
-                vm_protect(mach_task_self(), (vm_address_t)pstart, (vm_size_t)plen, FALSE, VM_PROT_READ);
+                if (isConst) {
+                    vm_protect(mach_task_self(), (vm_address_t)pstart, (vm_size_t)plen, FALSE, VM_PROT_READ);
+                }
             }
         }
         lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
@@ -476,14 +481,6 @@ static volatile int gQYGetPidTestHits = 0;
 static pid_t QY_TestGetPid(void) {
     gQYGetPidTestHits++;
     return gOrigGetPid ? gOrigGetPid() : -1;
-}
-
-static void *(*gOrigAutoreleasePoolPush)(void) = NULL;
-static volatile int gQYAutoreleaseHits = 0;
-static void *QY_AutoreleasePoolPush(void) {
-    if (gQYAutoreleaseHits < 5) QYLog(@"TEST app-image rebind objc_autoreleasePoolPush hit #%d", gQYAutoreleaseHits + 1);
-    gQYAutoreleaseHits++;
-    return gOrigAutoreleasePoolPush ? gOrigAutoreleasePoolPush() : NULL;
 }
 
 static void QYRunRebindSelfTest(void) {
@@ -559,8 +556,6 @@ static void QYBuildRebindTargets(void) {
     QYAddRebindTarget("AudioQueueStart", (void *)gOrigAudioQueueStart, (void *)QY_AudioQueueStart);
     QYAddRebindTarget("AudioComponentInstanceNew", (void *)gOrigAudioComponentInstanceNew, (void *)QY_AudioComponentInstanceNew);
     QYAddRebindTarget("AudioUnitAddRenderNotify", (void *)gOrigAudioUnitAddRenderNotify, (void *)QY_AudioUnitAddRenderNotify);
-    gOrigAutoreleasePoolPush = (void *(*)(void))dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
-    QYAddRebindTarget("objc_autoreleasePoolPush", (void *)gOrigAutoreleasePoolPush, (void *)QY_AutoreleasePoolPush);
 }
 
 static void QYInstallAudioInterpose(void) {
