@@ -177,6 +177,7 @@ __attribute__((constructor)) static void QYPluginInit(void) {
         origPreviewSetSession = (void (*)(id, SEL, AVCaptureSession *))QYSwizzle([AVCaptureVideoPreviewLayer class],
                   @selector(setSession:),
                   (IMP)qyPreviewSetSession);
+        QYInstallAudioHooks();
         [[QYController shared] start];
         dispatch_async(dispatch_get_main_queue(), ^{
             [[QYOverlayController shared] show];

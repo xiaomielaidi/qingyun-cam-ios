@@ -20,6 +20,8 @@
 - (void)resetAudio;
 - (BOOL)audioReady;
 - (NSString *)audioInfoString;
+// Render resampled mono OBS PCM as float (-1..1) for arbitrary capture paths.
+- (BOOL)renderOBSFloatFrames:(NSUInteger)frames sampleRate:(double)sampleRate into:(float *)out;
 
 // Return +1 retained replacement sample buffer, or NULL to keep original.
 - (CMSampleBufferRef)newVideoSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED;

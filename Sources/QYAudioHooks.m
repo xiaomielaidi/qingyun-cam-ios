@@ -1,0 +1,467 @@
+#import "QYCommon.h"
+#import "QYConfig.h"
+#import "QYMediaPipeline.h"
+#import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <objc/runtime.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <dlfcn.h>
+#import <string.h>
+#import <stdlib.h>
+#import <math.h>
+
+#pragma mark - Shared helpers
+
+static float *QYRenderOBSForFrames(NSUInteger frames, double rate) {
+    if (frames == 0 || rate < 8000.0 || rate > 192000.0) return NULL;
+    QYMediaPipeline *pipeline = [QYMediaPipeline shared];
+    if (![pipeline audioReady]) return NULL;
+    float *obs = (float *)calloc(frames, sizeof(float));
+    if (!obs) return NULL;
+    if (![pipeline renderOBSFloatFrames:frames sampleRate:rate into:obs]) {
+        free(obs);
+        return NULL;
+    }
+    return obs;
+}
+
+static inline float QYClampMix(double v) {
+    if (v > 1.0) return 1.0f;
+    if (v < -1.0) return -1.0f;
+    return (float)v;
+}
+
+#pragma mark - AVAudioEngine input tap
+
+static BOOL gQYLoggedTapCallback = NO;
+static BOOL gQYLoggedTapMixed = NO;
+static BOOL gQYLoggedTapUnsupported = NO;
+
+static void QYMixAVAudioBuffer(AVAudioPCMBuffer *buffer) {
+    if (!buffer || buffer.frameLength == 0) return;
+    AVAudioFormat *fmt = buffer.format;
+    if (!fmt) return;
+    NSUInteger frames = buffer.frameLength;
+    UInt32 channels = fmt.channelCount;
+    double rate = fmt.sampleRate;
+    if (!gQYLoggedTapCallback) {
+        gQYLoggedTapCallback = YES;
+        QYLog(@"AVAudioEngine input tap callback: frames=%lu rate=%.0f ch=%u interleaved=%d common=%ld",
+              (unsigned long)frames, rate, (unsigned)channels, fmt.isInterleaved ? 1 : 0, (long)fmt.commonFormat);
+    }
+    QYConfig *cfg = [QYConfig shared];
+    if (!cfg.enabled || !cfg.micEnabled) return;
+    if (channels == 0 || channels > 8) return;
+    if (fmt.commonFormat != AVAudioPCMFormatFloat32) {
+        if (!gQYLoggedTapUnsupported) {
+            gQYLoggedTapUnsupported = YES;
+            QYLog(@"AVAudioEngine tap format unsupported: common=%ld", (long)fmt.commonFormat);
+        }
+        return;
+    }
+    float *obs = QYRenderOBSForFrames(frames, rate);
+    if (!obs) return;
+    double gain = cfg.micMixVolume;
+    if (gain < 0.0) gain = 0.0;
+    if (gain > 1.0) gain = 1.0;
+    if (fmt.isInterleaved) {
+        float *data = buffer.floatChannelData[0];
+        if (!data) { free(obs); return; }
+        for (NSUInteger i = 0; i < frames; i++) {
+            double o = (double)obs[i];
+            for (UInt32 ch = 0; ch < channels; ch++) {
+                NSUInteger idx = i * channels + ch;
+                double v = o + (double)data[idx] * gain;
+                data[idx] = QYClampMix(v);
+            }
+        }
+    } else {
+        float **planes = buffer.floatChannelData;
+        if (!planes) { free(obs); return; }
+        for (UInt32 ch = 0; ch < channels; ch++) {
+            float *p = planes[ch];
+            if (!p) continue;
+            for (NSUInteger i = 0; i < frames; i++) {
+                double v = (double)obs[i] + (double)p[i] * gain;
+                p[i] = QYClampMix(v);
+            }
+        }
+    }
+    free(obs);
+    if (!gQYLoggedTapMixed) {
+        gQYLoggedTapMixed = YES;
+        QYLog(@"AVAudioEngine tap mixed: frames=%lu rate=%.0f ch=%u interleaved=%d micMix=%.0f%%",
+              (unsigned long)frames, rate, (unsigned)channels, fmt.isInterleaved ? 1 : 0, gain * 100.0);
+    }
+}
+
+static void (*gOrigInstallTapOnBus)(id, SEL, AVAudioNodeBus, AVAudioFrameCount, AVAudioFormat *, AVAudioNodeTapBlock) = NULL;
+static void (*gOrigInstallTapOnBusInput)(id, SEL, AVAudioNodeBus, AVAudioFrameCount, AVAudioFormat *, AVAudioNodeTapBlock) = NULL;
+
+static void QYInstallTapOnBus(id self, SEL _cmd, AVAudioNodeBus bus, AVAudioFrameCount bufferSize, AVAudioFormat *format, AVAudioNodeTapBlock block) {
+    Class inputCls = NSClassFromString(@"AVAudioInputNode");
+    BOOL isInput = (inputCls && [self isKindOfClass:inputCls]) ||
+                   [[NSStringFromClass([self class]) lowercaseString] containsString:@"input"];
+    void (*origTap)(id, SEL, AVAudioNodeBus, AVAudioFrameCount, AVAudioFormat *, AVAudioNodeTapBlock) =
+        (isInput && gOrigInstallTapOnBusInput) ? gOrigInstallTapOnBusInput : gOrigInstallTapOnBus;
+    if (!origTap) return;
+    if (!block) {
+        origTap(self, _cmd, bus, bufferSize, format, block);
+        return;
+    }
+    QYLog(@"AVAudioNode installTap: node=%@ bus=%u size=%u input=%d format=%@",
+          NSStringFromClass([self class]), (unsigned)bus, (unsigned)bufferSize, isInput ? 1 : 0, format);
+    AVAudioNodeTapBlock copied = [block copy];
+    AVAudioNodeTapBlock wrapped = ^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+        if (isInput) {
+            @try {
+                QYMixAVAudioBuffer(buffer);
+            } @catch (NSException *e) {
+                QYLog(@"AVAudioEngine tap mix exception: %@", e);
+            }
+        }
+        if (copied) copied(buffer, when);
+    };
+    origTap(self, _cmd, bus, bufferSize, format, wrapped);
+}
+
+#pragma mark - AudioQueue input
+
+@interface QYAudioQueueContext : NSObject
+@property (nonatomic, assign) AudioQueueInputCallback callback;
+@property (nonatomic, assign) void *userData;
+@property (nonatomic, assign) AudioStreamBasicDescription format;
+@end
+
+@implementation QYAudioQueueContext
+@end
+
+static NSMutableDictionary *gQYAudioQueueContexts = nil;
+static NSLock *gQYAudioQueueLock = nil;
+static BOOL gQYLoggedAudioQueueMix = NO;
+static BOOL gQYLoggedAudioQueueUnsupported = NO;
+
+static OSStatus (*gOrigAudioQueueNewInput)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *) = NULL;
+
+static void QYMixAudioQueueBuffer(QYAudioQueueContext *ctx, AudioQueueBufferRef buffer) {
+    if (!ctx || !buffer || !buffer->mAudioData || buffer->mAudioDataByteSize == 0) return;
+    QYConfig *cfg = [QYConfig shared];
+    if (!cfg.enabled || !cfg.micEnabled) return;
+    AudioStreamBasicDescription f = ctx.format;
+    if (f.mFormatID != kAudioFormatLinearPCM) return;
+    if (f.mFormatFlags & kAudioFormatFlagIsBigEndian) return;
+    UInt32 channels = f.mChannelsPerFrame;
+    if (channels == 0 || channels > 8) return;
+    if ((f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) && channels > 1) {
+        if (!gQYLoggedAudioQueueUnsupported) {
+            gQYLoggedAudioQueueUnsupported = YES;
+            QYLog(@"AudioQueue input format unsupported: non-interleaved ch=%u", (unsigned)channels);
+        }
+        return;
+    }
+    BOOL isFloat = (f.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    if ((isFloat && f.mBitsPerChannel != 32) || (!isFloat && f.mBitsPerChannel != 16)) return;
+    UInt32 bytesPerSample = isFloat ? 4 : 2;
+    UInt32 bytesPerFrame = bytesPerSample * channels;
+    if (f.mBytesPerFrame != 0 && f.mBytesPerFrame != bytesPerFrame) return;
+    UInt32 frames = buffer->mAudioDataByteSize / bytesPerFrame;
+    if (frames == 0) return;
+    double rate = f.mSampleRate > 0 ? f.mSampleRate : 48000.0;
+    float *obs = QYRenderOBSForFrames(frames, rate);
+    if (!obs) return;
+    double gain = cfg.micMixVolume;
+    if (gain < 0.0) gain = 0.0;
+    if (gain > 1.0) gain = 1.0;
+    if (isFloat) {
+        float *p = (float *)buffer->mAudioData;
+        for (NSUInteger i = 0; i < frames; i++) {
+            double o = (double)obs[i];
+            for (UInt32 ch = 0; ch < channels; ch++) {
+                NSUInteger idx = i * channels + ch;
+                double v = o + (double)p[idx] * gain;
+                p[idx] = QYClampMix(v);
+            }
+        }
+    } else {
+        int16_t *p = (int16_t *)buffer->mAudioData;
+        for (NSUInteger i = 0; i < frames; i++) {
+            double o = (double)obs[i];
+            for (UInt32 ch = 0; ch < channels; ch++) {
+                NSUInteger idx = i * channels + ch;
+                double v = o + ((double)p[idx] / 32768.0) * gain;
+                float c = QYClampMix(v);
+                long iv = lrint((double)c * 32767.0);
+                if (iv > 32767) iv = 32767;
+                if (iv < -32768) iv = -32768;
+                p[idx] = (int16_t)iv;
+            }
+        }
+    }
+    free(obs);
+    if (!gQYLoggedAudioQueueMix) {
+        gQYLoggedAudioQueueMix = YES;
+        QYLog(@"AudioQueue input mixed: frames=%lu rate=%.0f ch=%u %@ micMix=%.0f%%",
+              (unsigned long)frames, rate, (unsigned)channels, isFloat ? @"float32" : @"int16", gain * 100.0);
+    }
+}
+
+static void QYAudioQueueCallback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer,
+                                 const AudioTimeStamp *inStartTime, UInt32 inNumberPacketDescriptions,
+                                 const AudioStreamPacketDescription *inPacketDescs) {
+    QYAudioQueueContext *ctx = (__bridge QYAudioQueueContext *)inUserData;
+    if (!ctx) return;
+    @try {
+        QYMixAudioQueueBuffer(ctx, inBuffer);
+    } @catch (NSException *e) {
+        QYLog(@"AudioQueue mix exception: %@", e);
+    }
+    if (ctx.callback) {
+        ctx.callback(ctx.userData, inAQ, inBuffer, inStartTime, inNumberPacketDescriptions, inPacketDescs);
+    }
+}
+
+static OSStatus QY_AudioQueueNewInput(const AudioStreamBasicDescription *inFormat, AudioQueueInputCallback inCallbackProc,
+                                      void *inUserData, CFRunLoopRef inCallbackRunLoop, CFStringRef inCallbackRunLoopMode,
+                                      UInt32 inFlags, AudioQueueRef *outAQ) {
+    if (!gOrigAudioQueueNewInput) return -50;
+    QYAudioQueueContext *ctx = [[QYAudioQueueContext alloc] init];
+    ctx.callback = inCallbackProc;
+    ctx.userData = inUserData;
+    if (inFormat) ctx.format = *inFormat;
+    OSStatus st = gOrigAudioQueueNewInput(inFormat, QYAudioQueueCallback, (__bridge void *)ctx,
+                                          inCallbackRunLoop, inCallbackRunLoopMode, inFlags, outAQ);
+    if (st == noErr && outAQ && *outAQ) {
+        [gQYAudioQueueLock lock];
+        if (!gQYAudioQueueContexts) gQYAudioQueueContexts = [NSMutableDictionary dictionary];
+        NSValue *key = [NSValue valueWithPointer:(const void *)(*outAQ)];
+        gQYAudioQueueContexts[key] = ctx;
+        [gQYAudioQueueLock unlock];
+        QYLog(@"AudioQueueNewInput hooked: aq=%p rate=%.0f ch=%u flags=0x%x", *outAQ,
+              inFormat ? inFormat->mSampleRate : 0.0, inFormat ? inFormat->mChannelsPerFrame : 0,
+              inFormat ? inFormat->mFormatFlags : 0);
+    }
+    return st;
+}
+
+#pragma mark - AudioUnit input
+
+static OSStatus (*gOrigAudioUnitRender)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *,
+                                        UInt32, UInt32, AudioBufferList *) = NULL;
+static BOOL gQYLoggedAudioUnitMix = NO;
+static BOOL gQYLoggedAudioUnitUnsupported = NO;
+static uint32_t gQYLoggedAudioUnitBuses = 0;
+static double gQYAudioUnitRate = 0.0;
+
+static double QYAudioUnitSampleRate(AudioUnit unit, UInt32 bus) {
+    if (gQYAudioUnitRate >= 8000.0 && gQYAudioUnitRate <= 192000.0) return gQYAudioUnitRate;
+    AudioStreamBasicDescription asbd;
+    UInt32 size = sizeof(asbd);
+    OSStatus st = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, bus, &asbd, &size);
+    if (st != noErr || asbd.mSampleRate < 8000.0) {
+        size = sizeof(asbd);
+        st = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, bus, &asbd, &size);
+    }
+    if (st == noErr && asbd.mSampleRate >= 8000.0) {
+        gQYAudioUnitRate = asbd.mSampleRate;
+    } else {
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        double sr = session.sampleRate;
+        gQYAudioUnitRate = (sr >= 8000.0) ? sr : 48000.0;
+    }
+    return gQYAudioUnitRate;
+}
+
+static void QYMixAudioUnitData(AudioBufferList *ioData, UInt32 frames, UInt32 bus, AudioUnit unit) {
+    if (!ioData || frames == 0) return;
+    QYConfig *cfg = [QYConfig shared];
+    if (!cfg.enabled || !cfg.micEnabled) return;
+    double rate = QYAudioUnitSampleRate(unit, bus);
+    float *obs = QYRenderOBSForFrames(frames, rate);
+    if (!obs) return;
+    double gain = cfg.micMixVolume;
+    if (gain < 0.0) gain = 0.0;
+    if (gain > 1.0) gain = 1.0;
+    BOOL mixed = NO;
+    UInt32 bufCount = ioData->mNumberBuffers;
+    for (UInt32 bi = 0; bi < bufCount; bi++) {
+        AudioBuffer *ab = &ioData->mBuffers[bi];
+        if (!ab->mData || ab->mNumberChannels == 0 || ab->mDataByteSize == 0) continue;
+        UInt32 channels = ab->mNumberChannels;
+        size_t denom = (size_t)frames * (size_t)channels;
+        if (denom == 0 || (ab->mDataByteSize % denom) != 0) continue;
+        UInt32 bytesPerSample = (UInt32)(ab->mDataByteSize / denom);
+        if (bytesPerSample == 4) {
+            float *p = (float *)ab->mData;
+            for (NSUInteger i = 0; i < frames; i++) {
+                double o = (double)obs[i];
+                for (UInt32 ch = 0; ch < channels; ch++) {
+                    NSUInteger idx = i * channels + ch;
+                    double v = o + (double)p[idx] * gain;
+                    p[idx] = QYClampMix(v);
+                }
+            }
+            mixed = YES;
+        } else if (bytesPerSample == 2) {
+            int16_t *p = (int16_t *)ab->mData;
+            for (NSUInteger i = 0; i < frames; i++) {
+                double o = (double)obs[i];
+                for (UInt32 ch = 0; ch < channels; ch++) {
+                    NSUInteger idx = i * channels + ch;
+                    double v = o + ((double)p[idx] / 32768.0) * gain;
+                    float c = QYClampMix(v);
+                    long iv = lrint((double)c * 32767.0);
+                    if (iv > 32767) iv = 32767;
+                    if (iv < -32768) iv = -32768;
+                    p[idx] = (int16_t)iv;
+                }
+            }
+            mixed = YES;
+        } else if (!gQYLoggedAudioUnitUnsupported) {
+            gQYLoggedAudioUnitUnsupported = YES;
+            QYLog(@"AudioUnit input unsupported bytesPerSample=%u", (unsigned)bytesPerSample);
+        }
+    }
+    free(obs);
+    if (mixed && !gQYLoggedAudioUnitMix) {
+        gQYLoggedAudioUnitMix = YES;
+        QYLog(@"AudioUnit input mixed: bus=%u frames=%u buffers=%u rate=%.0f micMix=%.0f%%",
+              (unsigned)bus, (unsigned)frames, (unsigned)bufCount, rate, gain * 100.0);
+    }
+}
+
+static OSStatus QY_AudioUnitRender(AudioUnit inUnit, AudioUnitRenderActionFlags *ioActionFlags,
+                                  const AudioTimeStamp *inTimeStamp, UInt32 inBusNumber,
+                                  UInt32 inNumberFrames, AudioBufferList *ioData) {
+    if (!gOrigAudioUnitRender) return -50;
+    OSStatus st = gOrigAudioUnitRender(inUnit, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
+    if (st != noErr) return st;
+    if (!ioData || inNumberFrames == 0) return st;
+    if (inBusNumber < 32) {
+        uint32_t bit = 1u << inBusNumber;
+        if ((gQYLoggedAudioUnitBuses & bit) == 0) {
+            gQYLoggedAudioUnitBuses |= bit;
+            QYLog(@"AudioUnitRender call: unit=%p bus=%u frames=%u buffers=%u", inUnit,
+                  (unsigned)inBusNumber, (unsigned)inNumberFrames, (unsigned)ioData->mNumberBuffers);
+        }
+    }
+    if (inBusNumber != 0) {
+        @try {
+            QYMixAudioUnitData(ioData, inNumberFrames, inBusNumber, inUnit);
+        } @catch (NSException *e) {
+            QYLog(@"AudioUnit mix exception: %@", e);
+        }
+    }
+    return st;
+}
+
+#pragma mark - Image interposition
+
+typedef struct {
+    const void *replacement;
+    const void *replacee;
+} QYInterposeTuple;
+
+typedef void (*QYDyldDynamicInterposeFn)(const struct mach_header *, const QYInterposeTuple *, size_t);
+
+static QYInterposeTuple gQYInterposeTuples[2];
+static size_t gQYInterposeTupleCount = 0;
+static QYDyldDynamicInterposeFn gQYInterposeFn = NULL;
+static const struct mach_header *gQYInterposedImages[256];
+static int gQYInterposedImageCount = 0;
+
+static BOOL QYImageShouldInterpose(const struct mach_header *mh) {
+    if (!mh) return NO;
+    for (int i = 0; i < gQYInterposedImageCount; i++) {
+        if (gQYInterposedImages[i] == mh) return NO;
+    }
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        if (_dyld_get_image_header(i) == mh) {
+            const char *name = _dyld_get_image_name(i);
+            if (!name) return NO;
+            if (strstr(name, "QingyunCam") != NULL) return NO;
+            return strstr(name, ".app/") != NULL;
+        }
+    }
+    return NO;
+}
+
+static void QYInterposeImage(const struct mach_header *mh) {
+    if (!gQYInterposeFn || gQYInterposeTupleCount == 0 || !QYImageShouldInterpose(mh)) return;
+    gQYInterposeFn(mh, gQYInterposeTuples, gQYInterposeTupleCount);
+    if (gQYInterposedImageCount < 256) {
+        gQYInterposedImages[gQYInterposedImageCount++] = mh;
+    }
+}
+
+static void QYImageAdded(const struct mach_header *mh, intptr_t slide) {
+    (void)slide;
+    QYInterposeImage(mh);
+}
+
+static void QYInstallAudioInterpose(void) {
+    void *dyldHandle = dlopen("/usr/lib/libdyld.dylib", RTLD_LAZY);
+    if (!dyldHandle) dyldHandle = dlopen("/usr/lib/system/libdyld.dylib", RTLD_LAZY);
+    gQYInterposeFn = (QYDyldDynamicInterposeFn)dlsym(RTLD_DEFAULT, "dyld_dynamic_interpose");
+    if (!gQYInterposeFn && dyldHandle) gQYInterposeFn = (QYDyldDynamicInterposeFn)dlsym(dyldHandle, "dyld_dynamic_interpose");
+    if (!gQYInterposeFn) {
+        QYLog(@"dyld_dynamic_interpose not available; AudioUnit/AudioQueue hooks disabled");
+        return;
+    }
+    gQYInterposeTupleCount = 0;
+    if (gOrigAudioUnitRender) {
+        gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)QY_AudioUnitRender;
+        gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)gOrigAudioUnitRender;
+        gQYInterposeTupleCount++;
+    }
+    if (gOrigAudioQueueNewInput) {
+        gQYInterposeTuples[gQYInterposeTupleCount].replacement = (const void *)QY_AudioQueueNewInput;
+        gQYInterposeTuples[gQYInterposeTupleCount].replacee = (const void *)gOrigAudioQueueNewInput;
+        gQYInterposeTupleCount++;
+    }
+    if (gQYInterposeTupleCount == 0) return;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        QYInterposeImage(_dyld_get_image_header(i));
+    }
+    _dyld_register_func_for_add_image(QYImageAdded);
+    QYLog(@"audio interpose installed: images=%d tuples=%zu (AudioUnit=%d AudioQueue=%d)",
+          gQYInterposedImageCount, gQYInterposeTupleCount,
+          gOrigAudioUnitRender ? 1 : 0, gOrigAudioQueueNewInput ? 1 : 0);
+}
+
+#pragma mark - Install
+
+void QYInstallAudioHooks(void) {
+    @autoreleasepool {
+        gQYAudioQueueLock = [[NSLock alloc] init];
+        gQYAudioQueueContexts = [NSMutableDictionary dictionary];
+
+        SEL tapSel = @selector(installTapOnBus:bufferSize:format:block:);
+        Method tapMethod = class_getInstanceMethod([AVAudioNode class], tapSel);
+        if (tapMethod) {
+            gOrigInstallTapOnBus = (void (*)(id, SEL, AVAudioNodeBus, AVAudioFrameCount, AVAudioFormat *, AVAudioNodeTapBlock))method_getImplementation(tapMethod);
+            method_setImplementation(tapMethod, (IMP)QYInstallTapOnBus);
+            Class inputCls = NSClassFromString(@"AVAudioInputNode");
+            if (inputCls) {
+                Method inputMethod = class_getInstanceMethod(inputCls, tapSel);
+                if (inputMethod && method_getImplementation(inputMethod) != (IMP)QYInstallTapOnBus) {
+                    gOrigInstallTapOnBusInput = (void (*)(id, SEL, AVAudioNodeBus, AVAudioFrameCount, AVAudioFormat *, AVAudioNodeTapBlock))method_getImplementation(inputMethod);
+                    method_setImplementation(inputMethod, (IMP)QYInstallTapOnBus);
+                }
+            }
+            QYLog(@"swizzled AVAudioNode installTapOnBus (inputOverride=%d)", gOrigInstallTapOnBusInput ? 1 : 0);
+        } else {
+            QYLog(@"AVAudioNode installTapOnBus not found");
+        }
+
+        void *audioToolbox = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY);
+        gOrigAudioUnitRender = (OSStatus (*)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *))dlsym(audioToolbox ? audioToolbox : RTLD_DEFAULT, "AudioUnitRender");
+        if (!gOrigAudioUnitRender) gOrigAudioUnitRender = (OSStatus (*)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *))dlsym(RTLD_DEFAULT, "AudioUnitRender");
+        gOrigAudioQueueNewInput = (OSStatus (*)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *))dlsym(audioToolbox ? audioToolbox : RTLD_DEFAULT, "AudioQueueNewInput");
+        if (!gOrigAudioQueueNewInput) gOrigAudioQueueNewInput = (OSStatus (*)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *))dlsym(RTLD_DEFAULT, "AudioQueueNewInput");
+        QYLog(@"audio hook originals: AudioUnitRender=%p AudioQueueNewInput=%p", (void *)gOrigAudioUnitRender, (void *)gOrigAudioQueueNewInput);
+        QYInstallAudioInterpose();
+    }
+}
