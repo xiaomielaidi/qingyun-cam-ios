@@ -26,6 +26,9 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     NSString *_localStatus;
     NSString *_usbStatus;
     BOOL _usbFPSOptimized;
+    BOOL _loggedFirstUSBPacket;
+    BOOL _loggedFirstUSBFrame;
+    BOOL _loggedFirstUSBAudio;
 }
 - (void)startUSBServers;
 - (void)stopUSBServers;
@@ -244,6 +247,10 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
         }
     } else if (type == QY_PKT_VIDEO) {
         if (payload.length == 0) return;
+        if (!self->_loggedFirstUSBPacket) {
+            self->_loggedFirstUSBPacket = YES;
+            QYLog(@"USB first video packet: len=%lu flags=%u ts=%llu", (unsigned long)payload.length, flags, (unsigned long long)ts);
+        }
         if (!self->_usbFPSOptimized) {
             self->_usbFPSOptimized = YES;
             dispatch_async(dispatch_get_main_queue(), ^{ [self optimizeUSBCameraFrameRate]; });
@@ -257,6 +264,10 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 - (void)handleDecodedVideo:(CVPixelBufferRef)pixelBuffer {
     QYConfig *cfg = [QYConfig shared];
     if ([cfg.transport isEqualToString:@"lan"]) return;
+    if (!_loggedFirstUSBFrame) {
+        _loggedFirstUSBFrame = YES;
+        QYLog(@"USB first decoded frame: %zux%zu", CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer));
+    }
     [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
     if (cfg.autoEnableUSB && !cfg.enabled) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self setEnabled:YES]; });
@@ -266,6 +277,10 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 - (void)handleAudioChannelPacketType:(uint8_t)type flags:(uint8_t)flags timestamp:(uint64_t)ts payload:(NSData *)payload {
     if (![self usbTransportActive]) return;
     if (type == QY_PKT_AUDIO && payload.length > 0) {
+        if (!_loggedFirstUSBAudio) {
+            _loggedFirstUSBAudio = YES;
+            QYLog(@"USB first audio packet: len=%lu", (unsigned long)payload.length);
+        }
         [[QYMediaPipeline shared] appendAudioPCM:payload];
         QYConfig *cfg = [QYConfig shared];
         if (cfg.autoEnableUSB && !cfg.micEnabled) {
