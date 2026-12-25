@@ -61,6 +61,7 @@
 @interface QYLocalVideoSource : NSObject
 @property (nonatomic, assign) BOOL loops;
 @property (nonatomic, copy) void (^onPixelBuffer)(CVPixelBufferRef pixelBuffer);
+@property (nonatomic, copy) void (^onAudioPCM)(NSData *pcm);
 @property (nonatomic, copy) void (^onStatus)(NSString *status);
 - (instancetype)initWithURL:(NSURL *)url;
 - (void)start;

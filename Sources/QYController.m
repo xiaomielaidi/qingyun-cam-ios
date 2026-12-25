@@ -382,10 +382,14 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
         } else {
             _localStatus = @"本地视频启动中";
             __weak typeof(self) weakSelf = self;
+            [[QYMediaPipeline shared] resetAudio];
             _localSource = [[QYLocalVideoSource alloc] initWithURL:[NSURL fileURLWithPath:cfg.localVideoPath]];
             _localSource.loops = cfg.localLoop;
             _localSource.onPixelBuffer = ^(CVPixelBufferRef pixelBuffer) {
                 if (weakSelf) [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
+            };
+            _localSource.onAudioPCM = ^(NSData *pcm) {
+                [[QYMediaPipeline shared] appendAudioPCM:pcm];
             };
             _localSource.onStatus = ^(NSString *status) {
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -403,6 +407,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     if (_localSource) {
         [_localSource stop];
         _localSource = nil;
+        [[QYMediaPipeline shared] resetAudio];
     }
 }
 
