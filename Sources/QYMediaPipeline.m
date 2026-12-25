@@ -951,10 +951,15 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     id _endObserver;
     BOOL _running;
     NSUInteger _generation;
+    volatile BOOL _audioStop;
+    NSUInteger _audioGeneration;
 }
 - (void)setupPlayer;
 - (void)teardownPlayer;
 - (void)onTick:(CADisplayLink *)link;
+- (void)startAudioReader;
+- (void)stopAudioReader;
+- (void)audioThreadMain:(NSNumber *)genNum;
 @end
 
 @implementation QYLocalVideoSource
@@ -1012,10 +1017,121 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         }
     }];
     [_player play];
+    [self startAudioReader];
     if (_onStatus) _onStatus([NSString stringWithFormat:@"本地视频播放中：%@", _url.lastPathComponent]);
 }
 
+- (void)startAudioReader {
+    _audioStop = YES;
+    _audioGeneration++;
+    if (!_url || !_onAudioPCM) return;
+    _audioStop = NO;
+    NSUInteger gen = _audioGeneration;
+    [NSThread detachNewThreadSelector:@selector(audioThreadMain:) toTarget:self withObject:@(gen)];
+}
+
+- (void)stopAudioReader {
+    _audioStop = YES;
+    _audioGeneration++;
+}
+
+- (void)audioThreadMain:(NSNumber *)genNum {
+    @autoreleasepool {
+        NSUInteger gen = genNum.unsignedIntegerValue;
+        NSURL *url = _url;
+        if (!url || _audioStop || gen != _audioGeneration) return;
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @NO}];
+        NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+        if (tracks.count == 0) {
+            QYLog(@"local video has no audio track: %@", url.lastPathComponent);
+            return;
+        }
+        AVAssetTrack *track = tracks.firstObject;
+        NSDictionary *settings = @{
+            AVFormatIDKey : @(kAudioFormatLinearPCM),
+            AVSampleRateKey : @48000.0,
+            AVNumberOfChannelsKey : @1,
+            AVLinearPCMBitDepthKey : @16,
+            AVLinearPCMIsFloatKey : @NO,
+            AVLinearPCMIsBigEndianKey : @NO,
+            AVLinearPCMIsNonInterleaved : @NO,
+        };
+        BOOL loggedError = NO;
+        while (!_audioStop && _running && gen == _audioGeneration) {
+            @autoreleasepool {
+                NSError *error = nil;
+                AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
+                if (!reader) {
+                    if (!loggedError) {
+                        loggedError = YES;
+                        QYLog(@"local audio reader init failed: %@", error.localizedDescription);
+                    }
+                    break;
+                }
+                AVAssetReaderTrackOutput *out = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:settings];
+                out.alwaysCopiesSampleData = NO;
+                if (![reader canAddOutput:out]) {
+                    if (!loggedError) {
+                        loggedError = YES;
+                        QYLog(@"local audio reader cannot add output");
+                    }
+                    break;
+                }
+                [reader addOutput:out];
+                if (![reader startReading]) {
+                    if (!loggedError) {
+                        loggedError = YES;
+                        QYLog(@"local audio reader start failed: %@", reader.error.localizedDescription);
+                    }
+                    break;
+                }
+                CFAbsoluteTime startTime = CFAbsoluteTimeGetCurrent();
+                NSUInteger totalBytes = 0;
+                BOOL gotAny = NO;
+                while (!_audioStop && _running && gen == _audioGeneration && reader.status == AVAssetReaderStatusReading) {
+                    CMSampleBufferRef sb = [out copyNextSampleBuffer];
+                    if (!sb) break;
+                    CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
+                    if (bb) {
+                        size_t totalLen = 0;
+                        char *dataPtr = NULL;
+                        if (CMBlockBufferGetDataPointer(bb, 0, NULL, &totalLen, &dataPtr) == kCMBlockBufferNoErr && dataPtr && totalLen >= 2) {
+                            totalLen &= ~(size_t)1;
+                            if (totalLen > 0) {
+                                if (_onAudioPCM) {
+                                    _onAudioPCM([NSData dataWithBytes:dataPtr length:totalLen]);
+                                }
+                                gotAny = YES;
+                                totalBytes += totalLen;
+                                double target = startTime + (double)totalBytes / 96000.0;
+                                while (!_audioStop && _running && gen == _audioGeneration) {
+                                    double remain = target - CFAbsoluteTimeGetCurrent();
+                                    if (remain <= 0.005) break;
+                                    usleep((useconds_t)(MIN(remain, 0.05) * 1000000.0));
+                                }
+                            }
+                        }
+                    }
+                    CFRelease(sb);
+                }
+                AVAssetReaderStatus st = reader.status;
+                if (st == AVAssetReaderStatusFailed && !loggedError) {
+                    loggedError = YES;
+                    QYLog(@"local audio reader failed: %@", reader.error.localizedDescription);
+                }
+                [reader cancelReading];
+                out = nil;
+                reader = nil;
+                if (!_loops) break;
+                if (!gotAny) break;
+                if (st == AVAssetReaderStatusFailed) break;
+            }
+        }
+    }
+}
+
 - (void)teardownPlayer {
+    [self stopAudioReader];
     if (_endObserver) {
         [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
         _endObserver = nil;
