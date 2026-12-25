@@ -105,7 +105,9 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         _lock = [[NSLock alloc] init];
         _audioBuffer = [NSMutableData data];
         _poolCache = [NSMutableDictionary dictionary];
-        _ciContext = [CIContext contextWithOptions:nil];
+        // Disable CoreImage color management to avoid double gamma/range conversion
+        // (source HLS/USB frames are already display-referred BGRA).
+        _ciContext = [CIContext contextWithOptions:@{ kCIContextWorkingColorSpace : [NSNull null] }];
         _rgbColorSpace = CGColorSpaceCreateDeviceRGB();
     }
     return self;
@@ -325,6 +327,9 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 
     CVPixelBufferRef work = [self copyPixelBufferForFormat:kCVPixelFormatType_32BGRA width:dstWidth height:dstHeight];
     if (!work) { CVPixelBufferRelease(src); return NULL; }
+    CVBufferSetAttachment(work, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(work, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(work, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 
     @try {
         CIImage *ci = [CIImage imageWithCVPixelBuffer:src options:@{kCIImageColorSpace : [NSNull null]}];
@@ -354,7 +359,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         CGRect fullBounds = CGRectMake(0, 0, dstWidth, dstHeight);
         if (fitMode) {
             CIImage *black = [[CIImage imageWithColor:[CIColor colorWithRed:0.0 green:0.0 blue:0.0 alpha:1.0]] imageByCroppingToRect:fullBounds];
-            [_ciContext render:black toCVPixelBuffer:work bounds:fullBounds colorSpace:_rgbColorSpace];
+            [_ciContext render:black toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
         }
         if (cfg.blendEnabled && origImage) {
             double opacity = MAX(0.0, MIN(1.0, cfg.blendOpacity));
@@ -364,7 +369,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
             ci = [layer imageByApplyingFilter:@"CISourceOverCompositing"
                           withInputParameters:@{kCIInputBackgroundImageKey : origCI}];
         }
-        [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:_rgbColorSpace];
+        [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
     } @catch (NSException *e) {
         QYLog(@"video convert exception: %@", e);
         CVPixelBufferRelease(work);
