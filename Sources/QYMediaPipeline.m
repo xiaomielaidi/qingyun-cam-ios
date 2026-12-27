@@ -18,6 +18,8 @@
 
 #pragma mark - Helpers
 
+static const NSInteger kQYUSBAudioDelayMs = 300;
+
 static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_t height) {
     return (__bridge CFStringRef)[NSString stringWithFormat:@"%u_%zu_%zu", format, width, height];
 }
@@ -47,6 +49,8 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     BOOL _loggedFirstAudioReplace;
     BOOL _loggedFirstAudioFormat;
     BOOL _loggedTransferFail;
+    BOOL _audioDelayPrepared;
+    BOOL _loggedUSBAudioDelay;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
@@ -157,13 +161,29 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 
 - (void)appendAudioPCM:(NSData *)pcm {
     if (pcm.length == 0) return;
+    QYConfig *cfg = [QYConfig shared];
+    NSUInteger holdBytes = 0;
+    if ([cfg.transport isEqualToString:@"usb"]) {
+        holdBytes = (NSUInteger)kQYUSBAudioDelayMs * 96; // 48k mono s16le = 96 bytes/ms
+    }
     [_lock lock];
+    if (!_audioDelayPrepared) {
+        _audioDelayPrepared = YES;
+        if (holdBytes > 0 && _audioBuffer.length == 0) {
+            // Prepend delay with silence once; the normal consume path then stays real-time.
+            [_audioBuffer appendData:[NSMutableData dataWithLength:holdBytes]];
+            if (!_loggedUSBAudioDelay) {
+                _loggedUSBAudioDelay = YES;
+                QYLog(@"USB audio fixed delay enabled: %ld ms (prefill silence)", (long)kQYUSBAudioDelayMs);
+            }
+        }
+    }
     [_audioBuffer appendData:pcm];
     _lastAudioTime = CFAbsoluteTimeGetCurrent();
     _audioBytesReceived += pcm.length;
-    // Keep at most ~2 seconds of 48k mono s16le to avoid unbounded growth.
-    if (_audioBuffer.length > 192000 * 2) {
-        NSUInteger drop = _audioBuffer.length - 96000 * 2;
+    NSUInteger maxBytes = holdBytes + 192000;
+    if (_audioBuffer.length > maxBytes) {
+        NSUInteger drop = _audioBuffer.length - (holdBytes + 96000);
         [_audioBuffer replaceBytesInRange:NSMakeRange(0, drop) withBytes:NULL length:0];
     }
     [_lock unlock];
@@ -173,6 +193,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 - (void)resetAudio {
     [_lock lock];
     [_audioBuffer setLength:0];
+    _audioDelayPrepared = NO;
     _audioRemainder = 0;
     _lastAudioTime = 0;
     _audioBytesReceived = 0;
