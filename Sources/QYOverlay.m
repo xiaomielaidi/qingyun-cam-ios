@@ -40,6 +40,8 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 @interface QYOverlayRootViewController : UIViewController <UITextFieldDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic, strong) UIButton *floatButton;
 @property (nonatomic, strong) UIView *panel;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIView *contentView;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UISegmentedControl *transportControl;
@@ -101,13 +103,22 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.panel.layer.borderWidth = 1;
     self.panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.12].CGColor;
     self.panel.hidden = YES;
+    self.panel.clipsToBounds = YES;
     [self.view addSubview:self.panel];
+
+    self.scrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.scrollView.alwaysBounceVertical = YES;
+    self.scrollView.showsVerticalScrollIndicator = YES;
+    self.scrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+    [self.panel addSubview:self.scrollView];
+    self.contentView = [[UIView alloc] initWithFrame:CGRectZero];
+    [self.scrollView addSubview:self.contentView];
 
     self.titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.titleLabel.text = @"清风推流插件";
     self.titleLabel.textColor = [UIColor whiteColor];
     self.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-    [self.panel addSubview:self.titleLabel];
+    [self.contentView addSubview:self.titleLabel];
 
     self.logButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.logButton setTitle:@"日志" forState:UIControlStateNormal];
@@ -116,7 +127,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.logButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
     self.logButton.layer.cornerRadius = 6;
     [self.logButton addTarget:self action:@selector(onShowLogs:) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel addSubview:self.logButton];
+    [self.contentView addSubview:self.logButton];
 
     self.statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.statusLabel.textColor = [UIColor colorWithWhite:0.86 alpha:1];
@@ -124,7 +135,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.statusLabel.numberOfLines = 0;
     self.statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
     self.statusLabel.text = @"正在初始化…";
-    [self.panel addSubview:self.statusLabel];
+    [self.contentView addSubview:self.statusLabel];
 
     self.startButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.startButton setTitle:@"▶ 开始替换" forState:UIControlStateNormal];
@@ -133,19 +144,22 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.startButton.backgroundColor = [UIColor colorWithRed:0.13 green:0.68 blue:0.40 alpha:1];
     self.startButton.layer.cornerRadius = 9;
     [self.startButton addTarget:self action:@selector(onStartButton:) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel addSubview:self.startButton];
+    [self.contentView addSubview:self.startButton];
 
     self.transportControl = [[UISegmentedControl alloc] initWithItems:@[@"自动", @"局域网", @"USB", @"本地视频"]];
     self.transportControl.selectedSegmentIndex = 0;
     [self.transportControl addTarget:self action:@selector(onTransportChanged:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.transportControl];
+    [self.contentView addSubview:self.transportControl];
 
     self.hostField = [[UITextField alloc] initWithFrame:CGRectZero];
     self.hostField.placeholder = @"电脑局域网 IP，例如 192.168.1.100";
     self.hostField.textColor = [UIColor whiteColor];
     self.hostField.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
-    self.hostField.layer.cornerRadius = 8;
-    self.hostField.font = [UIFont systemFontOfSize:13];
+    self.hostField.layer.cornerRadius = 10;
+    self.hostField.layer.borderWidth = 1;
+    self.hostField.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
+    self.hostField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.hostField.font = [UIFont systemFontOfSize:14];
     self.hostField.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
     self.hostField.returnKeyType = UIReturnKeyDone;
     self.hostField.delegate = self;
@@ -153,49 +167,49 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.hostField.autocorrectionType = UITextAutocorrectionTypeNo;
     self.hostField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 1)];
     self.hostField.leftViewMode = UITextFieldViewModeAlways;
-    [self.panel addSubview:self.hostField];
+    [self.contentView addSubview:self.hostField];
 
     UILabel *enableLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     enableLabel.tag = 101;
     enableLabel.text = @"替换摄像头";
     enableLabel.textColor = [UIColor whiteColor];
     enableLabel.font = [UIFont systemFontOfSize:13];
-    [self.panel addSubview:enableLabel];
+    [self.contentView addSubview:enableLabel];
 
     self.enableSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
     [self.enableSwitch addTarget:self action:@selector(onEnableSwitch:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.enableSwitch];
+    [self.contentView addSubview:self.enableSwitch];
 
     UILabel *micLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     micLabel.tag = 102;
     micLabel.text = @"替换麦克风";
     micLabel.textColor = [UIColor whiteColor];
     micLabel.font = [UIFont systemFontOfSize:13];
-    [self.panel addSubview:micLabel];
+    [self.contentView addSubview:micLabel];
 
     self.micSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
     [self.micSwitch addTarget:self action:@selector(onMicSwitch:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.micSwitch];
+    [self.contentView addSubview:self.micSwitch];
 
     UILabel *micMixLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     micMixLabel.tag = 107;
     micMixLabel.text = @"原麦混入";
     micMixLabel.textColor = [UIColor whiteColor];
     micMixLabel.font = [UIFont systemFontOfSize:12];
-    [self.panel addSubview:micMixLabel];
+    [self.contentView addSubview:micMixLabel];
 
     self.micMixSlider = [[UISlider alloc] initWithFrame:CGRectZero];
     self.micMixSlider.minimumValue = 0.0;
     self.micMixSlider.maximumValue = 1.0;
     self.micMixSlider.value = 0.1;
     [self.micMixSlider addTarget:self action:@selector(onMicMixSlider:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.micMixSlider];
+    [self.contentView addSubview:self.micMixSlider];
 
     self.micMixValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.micMixValueLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1];
     self.micMixValueLabel.font = [UIFont systemFontOfSize:11];
     self.micMixValueLabel.text = @"10%";
-    [self.panel addSubview:self.micMixValueLabel];
+    [self.contentView addSubview:self.micMixValueLabel];
 
     self.localVideoButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.localVideoButton setTitle:@"选择本地视频" forState:UIControlStateNormal];
@@ -204,7 +218,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.localVideoButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
     self.localVideoButton.layer.cornerRadius = 7;
     [self.localVideoButton addTarget:self action:@selector(onSelectLocalVideo:) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel addSubview:self.localVideoButton];
+    [self.contentView addSubview:self.localVideoButton];
 
     self.clearLocalVideoButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.clearLocalVideoButton setTitle:@"清除" forState:UIControlStateNormal];
@@ -213,39 +227,39 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.clearLocalVideoButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
     self.clearLocalVideoButton.layer.cornerRadius = 7;
     [self.clearLocalVideoButton addTarget:self action:@selector(onClearLocalVideo:) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel addSubview:self.clearLocalVideoButton];
+    [self.contentView addSubview:self.clearLocalVideoButton];
 
     self.localVideoLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.localVideoLabel.textColor = [UIColor colorWithWhite:0.65 alpha:1];
     self.localVideoLabel.font = [UIFont systemFontOfSize:10.5];
     self.localVideoLabel.text = @"未选择本地视频";
-    [self.panel addSubview:self.localVideoLabel];
+    [self.contentView addSubview:self.localVideoLabel];
 
     self.localDisplayControl = [[UISegmentedControl alloc] initWithItems:@[@"完整显示", @"铺满画面"]];
     [self.localDisplayControl addTarget:self action:@selector(onLocalDisplayChanged:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.localDisplayControl];
+    [self.contentView addSubview:self.localDisplayControl];
 
     UILabel *localLoopLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     localLoopLabel.tag = 106;
     localLoopLabel.text = @"循环播放";
     localLoopLabel.textColor = [UIColor whiteColor];
     localLoopLabel.font = [UIFont systemFontOfSize:12];
-    [self.panel addSubview:localLoopLabel];
+    [self.contentView addSubview:localLoopLabel];
 
     self.localLoopSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
     [self.localLoopSwitch addTarget:self action:@selector(onLocalLoopSwitch:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.localLoopSwitch];
+    [self.contentView addSubview:self.localLoopSwitch];
 
     UILabel *mirrorLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     mirrorLabel.tag = 103;
     mirrorLabel.text = @"镜像画面";
     mirrorLabel.textColor = [UIColor whiteColor];
     mirrorLabel.font = [UIFont systemFontOfSize:13];
-    [self.panel addSubview:mirrorLabel];
+    [self.contentView addSubview:mirrorLabel];
 
     self.mirrorSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
     [self.mirrorSwitch addTarget:self action:@selector(onMirrorSwitch:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.mirrorSwitch];
+    [self.contentView addSubview:self.mirrorSwitch];
 
     self.rotationButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.rotationButton setTitle:@"旋转 0°" forState:UIControlStateNormal];
@@ -254,48 +268,48 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.rotationButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
     self.rotationButton.layer.cornerRadius = 7;
     [self.rotationButton addTarget:self action:@selector(onRotation:) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel addSubview:self.rotationButton];
+    [self.contentView addSubview:self.rotationButton];
 
     UILabel *blendLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     blendLabel.tag = 104;
     blendLabel.text = @"画面融合";
     blendLabel.textColor = [UIColor whiteColor];
     blendLabel.font = [UIFont systemFontOfSize:13];
-    [self.panel addSubview:blendLabel];
+    [self.contentView addSubview:blendLabel];
 
     self.blendSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
     [self.blendSwitch addTarget:self action:@selector(onBlendSwitch:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.blendSwitch];
+    [self.contentView addSubview:self.blendSwitch];
 
     self.blendSlider = [[UISlider alloc] initWithFrame:CGRectZero];
     self.blendSlider.minimumValue = 0.0;
     self.blendSlider.maximumValue = 1.0;
     self.blendSlider.value = 0.5;
     [self.blendSlider addTarget:self action:@selector(onBlendSlider:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.blendSlider];
+    [self.contentView addSubview:self.blendSlider];
 
     self.blendValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.blendValueLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1];
     self.blendValueLabel.font = [UIFont systemFontOfSize:11];
     self.blendValueLabel.text = @"50%";
-    [self.panel addSubview:self.blendValueLabel];
+    [self.contentView addSubview:self.blendValueLabel];
 
     UILabel *periodicLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     periodicLabel.tag = 105;
     periodicLabel.text = @"定时真实镜头";
     periodicLabel.textColor = [UIColor whiteColor];
     periodicLabel.font = [UIFont systemFontOfSize:13];
-    [self.panel addSubview:periodicLabel];
+    [self.contentView addSubview:periodicLabel];
 
     self.periodicSwitch = [[UISwitch alloc] initWithFrame:CGRectZero];
     [self.periodicSwitch addTarget:self action:@selector(onPeriodicSwitch:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.periodicSwitch];
+    [self.contentView addSubview:self.periodicSwitch];
 
     self.periodicHintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.periodicHintLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1];
     self.periodicHintLabel.font = [UIFont systemFontOfSize:10.5];
     self.periodicHintLabel.text = @"每隔2小时完整显示真实镜头2秒；OBS 断流时暂停。";
-    [self.panel addSubview:self.periodicHintLabel];
+    [self.contentView addSubview:self.periodicHintLabel];
 
     self.periodicIntervalButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.periodicIntervalButton setTitle:@"2小时" forState:UIControlStateNormal];
@@ -304,17 +318,17 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.periodicIntervalButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
     self.periodicIntervalButton.layer.cornerRadius = 7;
     [self.periodicIntervalButton addTarget:self action:@selector(onPeriodicInterval:) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel addSubview:self.periodicIntervalButton];
+    [self.contentView addSubview:self.periodicIntervalButton];
 
     self.periodicDurationControl = [[UISegmentedControl alloc] initWithItems:@[@"1秒", @"2秒", @"3秒"]];
     [self.periodicDurationControl addTarget:self action:@selector(onPeriodicDuration:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.periodicDurationControl];
+    [self.contentView addSubview:self.periodicDurationControl];
 
     self.hintLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.hintLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1];
     self.hintLabel.font = [UIFont systemFontOfSize:10.5];
     self.hintLabel.numberOfLines = 0;
-    [self.panel addSubview:self.hintLabel];
+    [self.contentView addSubview:self.hintLabel];
 
     self.applyButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.applyButton setTitle:@"保存并重连" forState:UIControlStateNormal];
@@ -323,7 +337,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.applyButton.backgroundColor = [UIColor colorWithRed:0.23 green:0.51 blue:0.96 alpha:1];
     self.applyButton.layer.cornerRadius = 8;
     [self.applyButton addTarget:self action:@selector(onApply:) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel addSubview:self.applyButton];
+    [self.contentView addSubview:self.applyButton];
 
     self.closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.closeButton setTitle:@"收起面板" forState:UIControlStateNormal];
@@ -332,15 +346,38 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.closeButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
     self.closeButton.layer.cornerRadius = 8;
     [self.closeButton addTarget:self action:@selector(onClosePanel:) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel addSubview:self.closeButton];
+    [self.contentView addSubview:self.closeButton];
 
     [self syncUIFromConfig];
 
     self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(onTimer:) userInfo:nil repeats:YES];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
 }
 
 - (void)dealloc {
     [self.statusTimer invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)keyboardWillShow:(NSNotification *)note {
+    CGRect kb = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect kbInView = [self.view convertRect:kb fromView:nil];
+    CGFloat overlap = MAX(0.0, CGRectGetMaxY(self.panel.frame) - CGRectGetMinY(kbInView));
+    UIEdgeInsets inset = self.scrollView.contentInset;
+    inset.bottom = overlap + 16.0;
+    self.scrollView.contentInset = inset;
+    self.scrollView.scrollIndicatorInsets = inset;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.scrollView scrollRectToVisible:CGRectInset(self.hostField.frame, 0, -12) animated:YES];
+    });
+}
+
+- (void)keyboardWillHide:(NSNotification *)note {
+    UIEdgeInsets inset = self.scrollView.contentInset;
+    inset.bottom = 0;
+    self.scrollView.contentInset = inset;
+    self.scrollView.scrollIndicatorInsets = inset;
 }
 
 - (void)viewDidLayoutSubviews {
@@ -359,52 +396,55 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
         }
     }
     CGFloat panelW = MIN(342.0, b.size.width - 24.0);
-    CGFloat panelH = MIN(642.0, b.size.height - 16.0);
+    CGFloat panelH = MIN(620.0, b.size.height - 24.0);
     self.panel.frame = CGRectMake((b.size.width - panelW) / 2.0, (b.size.height - panelH) / 2.0, panelW, panelH);
+    self.scrollView.frame = self.panel.bounds;
 
     CGFloat x = 16, y = 8, w = panelW - 32;
-    self.titleLabel.frame = CGRectMake(x, y, w - 64, 22);
-    self.logButton.frame = CGRectMake(x + w - 56, y - 1, 56, 26); y += 27;
-    self.statusLabel.frame = CGRectMake(x, y, w, 80); y += 85;
-    self.startButton.frame = CGRectMake(x, y, w, 38); y += 42;
-    self.transportControl.frame = CGRectMake(x, y, w, 32); y += 36;
-    self.hostField.frame = CGRectMake(x, y, w, 34); y += 37;
-    self.localVideoButton.frame = CGRectMake(x, y, 108, 30);
-    self.clearLocalVideoButton.frame = CGRectMake(x + 112, y, 48, 30);
-    self.localVideoLabel.frame = CGRectMake(x + 166, y, w - 166, 30); y += 34;
-    self.localDisplayControl.frame = CGRectMake(x, y, 142, 30);
-    UILabel *localLoopLabel = (UILabel *)[self.panel viewWithTag:106];
-    localLoopLabel.frame = CGRectMake(x + 152, y, 90, 30);
-    self.localLoopSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 33;
-    UILabel *enableLabel = (UILabel *)[self.panel viewWithTag:101];
-    UILabel *micLabel = (UILabel *)[self.panel viewWithTag:102];
-    UILabel *mirrorLabel = (UILabel *)[self.panel viewWithTag:103];
-    UILabel *blendLabel = (UILabel *)[self.panel viewWithTag:104];
-    UILabel *periodicLabel = (UILabel *)[self.panel viewWithTag:105];
-    UILabel *micMixLabel = (UILabel *)[self.panel viewWithTag:107];
-    enableLabel.frame = CGRectMake(x, y, 140, 30);
-    self.enableSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 33;
-    micLabel.frame = CGRectMake(x, y, 140, 30);
-    self.micSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
-    micMixLabel.frame = CGRectMake(x, y, 76, 28);
-    self.micMixSlider.frame = CGRectMake(x + 80, y + 1, w - 80 - 44, 26);
-    self.micMixValueLabel.frame = CGRectMake(x + w - 40, y, 40, 28); y += 31;
-    mirrorLabel.frame = CGRectMake(x, y, 100, 30);
-    self.mirrorSwitch.frame = CGRectMake(x + 100, y - 1, 51, 31);
-    self.rotationButton.frame = CGRectMake(x + w - 96, y, 96, 30); y += 33;
-    blendLabel.frame = CGRectMake(x, y, 100, 30);
-    self.blendSwitch.frame = CGRectMake(x + 100, y - 1, 51, 31);
-    self.blendValueLabel.frame = CGRectMake(x + w - 40, y, 40, 30);
-    self.blendSlider.frame = CGRectMake(x + 158, y + 2, w - 158 - 44, 26); y += 33;
-    periodicLabel.frame = CGRectMake(x, y, 130, 30);
-    self.periodicSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
-    self.periodicIntervalButton.frame = CGRectMake(x, y, 112, 30);
-    self.periodicDurationControl.frame = CGRectMake(x + 118, y, w - 118, 30); y += 32;
-    self.periodicHintLabel.frame = CGRectMake(x, y, w, 18); y += 21;
-    self.hintLabel.frame = CGRectMake(x, y, w, 28); y += 30;
+    self.titleLabel.frame = CGRectMake(x, y, w - 64, 24);
+    self.logButton.frame = CGRectMake(x + w - 56, y - 1, 56, 28); y += 31;
+    self.statusLabel.frame = CGRectMake(x, y, w, 82); y += 88;
+    self.startButton.frame = CGRectMake(x, y, w, 42); y += 48;
+    self.transportControl.frame = CGRectMake(x, y, w, 34); y += 40;
+    self.hostField.frame = CGRectMake(x, y, w, 46); y += 52;
+    self.localVideoButton.frame = CGRectMake(x, y, 108, 34);
+    self.clearLocalVideoButton.frame = CGRectMake(x + 112, y, 52, 34);
+    self.localVideoLabel.frame = CGRectMake(x + 168, y, w - 168, 34); y += 38;
+    self.localDisplayControl.frame = CGRectMake(x, y, 150, 34);
+    UILabel *localLoopLabel = (UILabel *)[self.contentView viewWithTag:106];
+    localLoopLabel.frame = CGRectMake(x + 160, y, 90, 34);
+    self.localLoopSwitch.frame = CGRectMake(x + w - 51, y, 51, 31); y += 38;
+    UILabel *enableLabel = (UILabel *)[self.contentView viewWithTag:101];
+    UILabel *micLabel = (UILabel *)[self.contentView viewWithTag:102];
+    UILabel *mirrorLabel = (UILabel *)[self.contentView viewWithTag:103];
+    UILabel *blendLabel = (UILabel *)[self.contentView viewWithTag:104];
+    UILabel *periodicLabel = (UILabel *)[self.contentView viewWithTag:105];
+    UILabel *micMixLabel = (UILabel *)[self.contentView viewWithTag:107];
+    enableLabel.frame = CGRectMake(x, y, 140, 34);
+    self.enableSwitch.frame = CGRectMake(x + w - 51, y, 51, 31); y += 36;
+    micLabel.frame = CGRectMake(x, y, 140, 34);
+    self.micSwitch.frame = CGRectMake(x + w - 51, y, 51, 31); y += 36;
+    micMixLabel.frame = CGRectMake(x, y, 78, 30);
+    self.micMixSlider.frame = CGRectMake(x + 82, y + 2, w - 82 - 44, 28);
+    self.micMixValueLabel.frame = CGRectMake(x + w - 40, y, 40, 30); y += 34;
+    mirrorLabel.frame = CGRectMake(x, y, 100, 34);
+    self.mirrorSwitch.frame = CGRectMake(x + 100, y, 51, 31);
+    self.rotationButton.frame = CGRectMake(x + w - 104, y, 104, 34); y += 36;
+    blendLabel.frame = CGRectMake(x, y, 100, 34);
+    self.blendSwitch.frame = CGRectMake(x + 100, y, 51, 31);
+    self.blendValueLabel.frame = CGRectMake(x + w - 40, y, 40, 34);
+    self.blendSlider.frame = CGRectMake(x + 158, y + 3, w - 158 - 44, 28); y += 36;
+    periodicLabel.frame = CGRectMake(x, y, 130, 34);
+    self.periodicSwitch.frame = CGRectMake(x + w - 51, y, 51, 31); y += 34;
+    self.periodicIntervalButton.frame = CGRectMake(x, y, 112, 34);
+    self.periodicDurationControl.frame = CGRectMake(x + 118, y, w - 118, 34); y += 38;
+    self.periodicHintLabel.frame = CGRectMake(x, y, w, 18); y += 22;
+    self.hintLabel.frame = CGRectMake(x, y, w, 32); y += 38;
     CGFloat bw = (w - 10) / 2.0;
-    self.applyButton.frame = CGRectMake(x, y, bw, 34);
-    self.closeButton.frame = CGRectMake(x + bw + 10, y, bw, 34);
+    self.applyButton.frame = CGRectMake(x, y, bw, 40);
+    self.closeButton.frame = CGRectMake(x + bw + 10, y, bw, 40); y += 48;
+    self.contentView.frame = CGRectMake(0, 0, panelW, y);
+    self.scrollView.contentSize = CGSizeMake(panelW, y);
 }
 
 - (void)syncUIFromConfig {
@@ -482,6 +522,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.panel.hidden = NO;
     [self syncUIFromConfig];
     [self.view bringSubviewToFront:self.panel];
+    [self.scrollView setContentOffset:CGPointZero animated:NO];
 }
 
 - (void)onStartButton:(UIButton *)sender {
@@ -710,6 +751,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 }
 
 - (void)onClosePanel:(UIButton *)sender {
+    [self.view endEditing:YES];
     self.panel.hidden = YES;
 }
 
