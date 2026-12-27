@@ -157,13 +157,18 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 
 - (void)appendAudioPCM:(NSData *)pcm {
     if (pcm.length == 0) return;
+    NSInteger delayMs = [QYConfig shared].audioInjectDelayMs;
+    if (delayMs < 0) delayMs = 0;
+    if (delayMs > 2000) delayMs = 2000;
+    NSUInteger holdBytes = (NSUInteger)delayMs * 96; // 48k mono s16le = 96 bytes/ms
     [_lock lock];
     [_audioBuffer appendData:pcm];
     _lastAudioTime = CFAbsoluteTimeGetCurrent();
     _audioBytesReceived += pcm.length;
-    // Keep at most ~2 seconds of 48k mono s16le to avoid unbounded growth.
-    if (_audioBuffer.length > 192000 * 2) {
-        NSUInteger drop = _audioBuffer.length - 96000 * 2;
+    // Keep at most delay + ~2 seconds to avoid unbounded growth.
+    NSUInteger maxBytes = holdBytes + 192000;
+    if (_audioBuffer.length > maxBytes) {
+        NSUInteger drop = _audioBuffer.length - (holdBytes + 96000);
         [_audioBuffer replaceBytesInRange:NSMakeRange(0, drop) withBytes:NULL length:0];
     }
     [_lock unlock];
@@ -180,8 +185,12 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 }
 
 - (BOOL)audioReady {
+    NSInteger delayMs = [QYConfig shared].audioInjectDelayMs;
+    if (delayMs < 0) delayMs = 0;
+    if (delayMs > 2000) delayMs = 2000;
+    NSUInteger holdBytes = (NSUInteger)delayMs * 96;
     [_lock lock];
-    BOOL ready = (_audioBuffer.length > 0) && (CFAbsoluteTimeGetCurrent() - _lastAudioTime < 3.0);
+    BOOL ready = (_audioBuffer.length > holdBytes) && (CFAbsoluteTimeGetCurrent() - _lastAudioTime < 3.0);
     [_lock unlock];
     return ready;
 }
@@ -189,11 +198,16 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 - (BOOL)renderOBSFloatFrames:(NSUInteger)frames sampleRate:(double)sampleRate into:(float *)out {
     if (frames == 0 || !out || sampleRate < 8000.0 || sampleRate > 192000.0) return NO;
     double step = (double)QY_SOURCE_SAMPLE_RATE / sampleRate;
+    NSInteger delayMs = [QYConfig shared].audioInjectDelayMs;
+    if (delayMs < 0) delayMs = 0;
+    if (delayMs > 2000) delayMs = 2000;
+    NSUInteger holdBytes = (NSUInteger)delayMs * 96;
     [_lock lock];
-    if (_audioBuffer.length == 0 || (CFAbsoluteTimeGetCurrent() - _lastAudioTime > 3.0)) {
+    if (_audioBuffer.length <= holdBytes || (CFAbsoluteTimeGetCurrent() - _lastAudioTime > 3.0)) {
         [_lock unlock];
         return NO;
     }
+    NSUInteger availableBytes = _audioBuffer.length - holdBytes;
     double oldRemainder = _audioRemainder;
     double total = oldRemainder + (double)frames * step;
     NSUInteger popFrames = (NSUInteger)floor(total);
@@ -204,10 +218,10 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         [_lock unlock];
         return NO;
     }
-    if (_audioBuffer.length > 0) {
-        NSUInteger copyBytes = MIN(_audioBuffer.length, wantBytes);
+    if (availableBytes > 0) {
+        NSUInteger copyBytes = MIN(availableBytes, wantBytes);
         memcpy(tmp, _audioBuffer.bytes, copyBytes);
-        NSUInteger consumeBytes = MIN(_audioBuffer.length, popFrames * sizeof(int16_t));
+        NSUInteger consumeBytes = MIN(availableBytes, popFrames * sizeof(int16_t));
         if (consumeBytes > 0) {
             [_audioBuffer replaceBytesInRange:NSMakeRange(0, consumeBytes) withBytes:NULL length:0];
         }
@@ -470,6 +484,10 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     }
     if (isBigEndian) return NULL; // practically not used by iOS capture pipelines
 
+    NSInteger delayMs = [QYConfig shared].audioInjectDelayMs;
+    if (delayMs < 0) delayMs = 0;
+    if (delayMs > 2000) delayMs = 2000;
+    NSUInteger holdBytes = (NSUInteger)delayMs * 96; // 48k mono s16le = 96 bytes/ms
     double step = (double)QY_SOURCE_SAMPLE_RATE / destRate;
     double oldRemainder;
     NSUInteger popFrames;
@@ -481,13 +499,14 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     popFrames = (NSUInteger)floor(total);
     _audioRemainder = total - (double)popFrames;
 
-    NSUInteger wantBytes = (popFrames + 1) * sizeof(int16_t);
+    NSUInteger wantBytes = (popFrames + 2) * sizeof(int16_t);
     [sourceChunk setLength:wantBytes];
     memset(sourceChunk.mutableBytes, 0, wantBytes);
-    if (_audioBuffer.length > 0) {
-        NSUInteger copyBytes = MIN(_audioBuffer.length, wantBytes);
+    NSUInteger availableBytes = _audioBuffer.length > holdBytes ? (_audioBuffer.length - holdBytes) : 0;
+    if (availableBytes > 0) {
+        NSUInteger copyBytes = MIN(availableBytes, wantBytes);
         memcpy(sourceChunk.mutableBytes, _audioBuffer.bytes, copyBytes);
-        NSUInteger consumeBytes = MIN(_audioBuffer.length, popFrames * sizeof(int16_t));
+        NSUInteger consumeBytes = MIN(availableBytes, popFrames * sizeof(int16_t));
         if (consumeBytes > 0) {
             [_audioBuffer replaceBytesInRange:NSMakeRange(0, consumeBytes) withBytes:NULL length:0];
         }
