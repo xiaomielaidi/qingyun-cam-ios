@@ -18,8 +18,6 @@
 
 #pragma mark - Helpers
 
-static const NSInteger kQYUSBAudioDelayMs = 185;
-
 static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_t height) {
     return (__bridge CFStringRef)[NSString stringWithFormat:@"%u_%zu_%zu", format, width, height];
 }
@@ -50,6 +48,7 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     BOOL _loggedFirstAudioFormat;
     BOOL _loggedTransferFail;
     BOOL _audioDelayPrepared;
+    NSUInteger _audioPreparedHoldBytes;
     BOOL _loggedUSBAudioDelay;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
@@ -162,21 +161,28 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 - (void)appendAudioPCM:(NSData *)pcm {
     if (pcm.length == 0) return;
     QYConfig *cfg = [QYConfig shared];
+    NSInteger delayMs = cfg.audioInjectDelayMs;
+    if (delayMs < 0) delayMs = 0;
+    if (delayMs > 5000) delayMs = 5000;
     NSUInteger holdBytes = 0;
     if ([cfg.transport isEqualToString:@"usb"]) {
-        holdBytes = (NSUInteger)kQYUSBAudioDelayMs * 96; // 48k mono s16le = 96 bytes/ms
+        holdBytes = (NSUInteger)delayMs * 96; // 48k mono s16le = 96 bytes/ms
     }
     [_lock lock];
+    if (_audioDelayPrepared && _audioPreparedHoldBytes != holdBytes) {
+        // Delay changed while running: drop current buffer and re-prime with new delay.
+        [_audioBuffer setLength:0];
+        _audioRemainder = 0;
+        _audioDelayPrepared = NO;
+    }
     if (!_audioDelayPrepared) {
         _audioDelayPrepared = YES;
+        _audioPreparedHoldBytes = holdBytes;
         if (holdBytes > 0 && _audioBuffer.length == 0) {
             // Prepend delay with silence once; the normal consume path then stays real-time.
             [_audioBuffer appendData:[NSMutableData dataWithLength:holdBytes]];
-            if (!_loggedUSBAudioDelay) {
-                _loggedUSBAudioDelay = YES;
-                QYLog(@"USB audio fixed delay enabled: %ld ms (prefill silence)", (long)kQYUSBAudioDelayMs);
-            }
         }
+        QYLog(@"USB audio delay configured: %ld ms (prefill silence, transport=%@)", (long)delayMs, cfg.transport ?: @"");
     }
     [_audioBuffer appendData:pcm];
     _lastAudioTime = CFAbsoluteTimeGetCurrent();
@@ -194,6 +200,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     [_lock lock];
     [_audioBuffer setLength:0];
     _audioDelayPrepared = NO;
+    _audioPreparedHoldBytes = 0;
     _audioRemainder = 0;
     _lastAudioTime = 0;
     _audioBytesReceived = 0;
