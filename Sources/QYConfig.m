@@ -24,7 +24,6 @@ static NSString *const kQYKeyLocalLoop       = @"qy.localLoop";
 static NSString *const kQYKeyAudioMode       = @"qy.audioMode";
 static NSString *const kQYKeyAudioFollowVideo= @"qy.audioFollowVideo";
 static NSString *const kQYKeyMicMixVolume    = @"qy.micMixVolume";
-static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
 
 @implementation QYConfig
 
@@ -63,7 +62,6 @@ static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
         kQYKeyAudioMode        : @0,
         kQYKeyAudioFollowVideo : @YES,
         kQYKeyMicMixVolume     : @0.10,
-        kQYKeyAudioInjectDelay : @0,
     }];
     _enabled       = [d boolForKey:kQYKeyEnabled];
     _micEnabled    = [d boolForKey:kQYKeyMicEnabled];
@@ -87,7 +85,6 @@ static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
     _audioMode      = [d integerForKey:kQYKeyAudioMode];
     _audioFollowVideo = [d boolForKey:kQYKeyAudioFollowVideo];
     _micMixVolume   = [d doubleForKey:kQYKeyMicMixVolume];
-    _audioInjectDelayMs = [d integerForKey:kQYKeyAudioInjectDelay];
     if (_hlsPort <= 0 || _hlsPort > 65535) _hlsPort = QY_DEFAULT_HLS_PORT;
     if (_httpAudioPort <= 0 || _httpAudioPort > 65535) _httpAudioPort = QY_DEFAULT_HTTP_AUDIO_PORT;
     if (_videoPort <= 0 || _videoPort > 65535) _videoPort = QY_DEFAULT_VIDEO_PORT;
@@ -104,8 +101,6 @@ static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
     if (_blendOpacity > 1.0) _blendOpacity = 1.0;
     if (_micMixVolume < 0.0) _micMixVolume = 0.0;
     if (_micMixVolume > 1.0) _micMixVolume = 1.0;
-    if (_audioInjectDelayMs < 0) _audioInjectDelayMs = 0;
-    if (_audioInjectDelayMs > 2000) _audioInjectDelayMs = 2000;
     if (![_transport isEqualToString:@"lan"] &&
         ![_transport isEqualToString:@"usb"] &&
         ![_transport isEqualToString:@"local"]) {
@@ -137,7 +132,6 @@ static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
     [d setInteger:_audioMode forKey:kQYKeyAudioMode];
     [d setBool:_audioFollowVideo forKey:kQYKeyAudioFollowVideo];
     [d setDouble:_micMixVolume forKey:kQYKeyMicMixVolume];
-    [d setInteger:_audioInjectDelayMs forKey:kQYKeyAudioInjectDelay];
     [d synchronize];
     [[NSNotificationCenter defaultCenter] postNotificationName:QYConfigChangedNotification object:self];
 }

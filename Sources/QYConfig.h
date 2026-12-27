@@ -29,7 +29,6 @@ extern NSString *const QYConfigChangedNotification;
 @property (nonatomic, assign) NSInteger audioMode;   // 0=外放试听, 1=内录（预留）
 @property (nonatomic, assign) BOOL audioFollowVideo; // 声音跟随画面（预留）
 @property (nonatomic, assign) double micMixVolume;    // 原麦克风混入音量 0..1（默认约0.1）
-@property (nonatomic, assign) NSInteger audioInjectDelayMs; // 送入麦克风/PCM 的延迟补偿（毫秒，0..2000）
 
 + (instancetype)shared;
 

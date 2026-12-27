@@ -52,8 +52,6 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 @property (nonatomic, strong) UIButton *logButton;
 @property (nonatomic, strong) UISlider *micMixSlider;
 @property (nonatomic, strong) UILabel *micMixValueLabel;
-@property (nonatomic, strong) UISlider *delaySlider;
-@property (nonatomic, strong) UILabel *delayValueLabel;
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) UIButton *localVideoButton;
 @property (nonatomic, strong) UIButton *clearLocalVideoButton;
@@ -198,26 +196,6 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.micMixValueLabel.font = [UIFont systemFontOfSize:11];
     self.micMixValueLabel.text = @"10%";
     [self.panel addSubview:self.micMixValueLabel];
-
-    UILabel *delayLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    delayLabel.tag = 108;
-    delayLabel.text = @"声音延迟";
-    delayLabel.textColor = [UIColor whiteColor];
-    delayLabel.font = [UIFont systemFontOfSize:12];
-    [self.panel addSubview:delayLabel];
-
-    self.delaySlider = [[UISlider alloc] initWithFrame:CGRectZero];
-    self.delaySlider.minimumValue = 0.0;
-    self.delaySlider.maximumValue = 1000.0;
-    self.delaySlider.value = 0.0;
-    [self.delaySlider addTarget:self action:@selector(onDelaySlider:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.delaySlider];
-
-    self.delayValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.delayValueLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1];
-    self.delayValueLabel.font = [UIFont systemFontOfSize:11];
-    self.delayValueLabel.text = @"0ms";
-    [self.panel addSubview:self.delayValueLabel];
 
     self.localVideoButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.localVideoButton setTitle:@"选择本地视频" forState:UIControlStateNormal];
@@ -381,7 +359,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
         }
     }
     CGFloat panelW = MIN(342.0, b.size.width - 24.0);
-    CGFloat panelH = MIN(650.0, b.size.height - 8.0);
+    CGFloat panelH = MIN(642.0, b.size.height - 16.0);
     self.panel.frame = CGRectMake((b.size.width - panelW) / 2.0, (b.size.height - panelH) / 2.0, panelW, panelH);
 
     CGFloat x = 16, y = 8, w = panelW - 32;
@@ -389,45 +367,41 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.logButton.frame = CGRectMake(x + w - 56, y - 1, 56, 26); y += 27;
     self.statusLabel.frame = CGRectMake(x, y, w, 80); y += 85;
     self.startButton.frame = CGRectMake(x, y, w, 38); y += 42;
-    self.transportControl.frame = CGRectMake(x, y, w, 32); y += 34;
-    self.hostField.frame = CGRectMake(x, y, w, 34); y += 35;
+    self.transportControl.frame = CGRectMake(x, y, w, 32); y += 36;
+    self.hostField.frame = CGRectMake(x, y, w, 34); y += 37;
     self.localVideoButton.frame = CGRectMake(x, y, 108, 30);
     self.clearLocalVideoButton.frame = CGRectMake(x + 112, y, 48, 30);
-    self.localVideoLabel.frame = CGRectMake(x + 166, y, w - 166, 30); y += 32;
+    self.localVideoLabel.frame = CGRectMake(x + 166, y, w - 166, 30); y += 34;
     self.localDisplayControl.frame = CGRectMake(x, y, 142, 30);
     UILabel *localLoopLabel = (UILabel *)[self.panel viewWithTag:106];
     localLoopLabel.frame = CGRectMake(x + 152, y, 90, 30);
-    self.localLoopSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
+    self.localLoopSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 33;
     UILabel *enableLabel = (UILabel *)[self.panel viewWithTag:101];
     UILabel *micLabel = (UILabel *)[self.panel viewWithTag:102];
     UILabel *mirrorLabel = (UILabel *)[self.panel viewWithTag:103];
     UILabel *blendLabel = (UILabel *)[self.panel viewWithTag:104];
     UILabel *periodicLabel = (UILabel *)[self.panel viewWithTag:105];
     UILabel *micMixLabel = (UILabel *)[self.panel viewWithTag:107];
-    UILabel *delayLabel = (UILabel *)[self.panel viewWithTag:108];
     enableLabel.frame = CGRectMake(x, y, 140, 30);
-    self.enableSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
+    self.enableSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 33;
     micLabel.frame = CGRectMake(x, y, 140, 30);
-    self.micSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 29;
+    self.micSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
     micMixLabel.frame = CGRectMake(x, y, 76, 28);
     self.micMixSlider.frame = CGRectMake(x + 80, y + 1, w - 80 - 44, 26);
-    self.micMixValueLabel.frame = CGRectMake(x + w - 40, y, 40, 28); y += 29;
-    delayLabel.frame = CGRectMake(x, y, 76, 28);
-    self.delaySlider.frame = CGRectMake(x + 80, y + 1, w - 80 - 54, 26);
-    self.delayValueLabel.frame = CGRectMake(x + w - 50, y, 50, 28); y += 29;
+    self.micMixValueLabel.frame = CGRectMake(x + w - 40, y, 40, 28); y += 31;
     mirrorLabel.frame = CGRectMake(x, y, 100, 30);
     self.mirrorSwitch.frame = CGRectMake(x + 100, y - 1, 51, 31);
-    self.rotationButton.frame = CGRectMake(x + w - 96, y, 96, 30); y += 31;
+    self.rotationButton.frame = CGRectMake(x + w - 96, y, 96, 30); y += 33;
     blendLabel.frame = CGRectMake(x, y, 100, 30);
     self.blendSwitch.frame = CGRectMake(x + 100, y - 1, 51, 31);
     self.blendValueLabel.frame = CGRectMake(x + w - 40, y, 40, 30);
-    self.blendSlider.frame = CGRectMake(x + 158, y + 2, w - 158 - 44, 26); y += 31;
+    self.blendSlider.frame = CGRectMake(x + 158, y + 2, w - 158 - 44, 26); y += 33;
     periodicLabel.frame = CGRectMake(x, y, 130, 30);
-    self.periodicSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 29;
+    self.periodicSwitch.frame = CGRectMake(x + w - 51, y - 1, 51, 31); y += 31;
     self.periodicIntervalButton.frame = CGRectMake(x, y, 112, 30);
-    self.periodicDurationControl.frame = CGRectMake(x + 118, y, w - 118, 30); y += 30;
-    self.periodicHintLabel.frame = CGRectMake(x, y, w, 18); y += 18;
-    self.hintLabel.frame = CGRectMake(x, y, w, 26); y += 26;
+    self.periodicDurationControl.frame = CGRectMake(x + 118, y, w - 118, 30); y += 32;
+    self.periodicHintLabel.frame = CGRectMake(x, y, w, 18); y += 21;
+    self.hintLabel.frame = CGRectMake(x, y, w, 28); y += 30;
     CGFloat bw = (w - 10) / 2.0;
     self.applyButton.frame = CGRectMake(x, y, bw, 34);
     self.closeButton.frame = CGRectMake(x + bw + 10, y, bw, 34);
@@ -453,8 +427,6 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.localLoopSwitch.on = cfg.localLoop;
     self.micMixSlider.value = (float)cfg.micMixVolume;
     self.micMixValueLabel.text = [NSString stringWithFormat:@"%.0f%%", cfg.micMixVolume * 100.0];
-    self.delaySlider.value = (float)cfg.audioInjectDelayMs;
-    self.delayValueLabel.text = [NSString stringWithFormat:@"%ldms", (long)cfg.audioInjectDelayMs];
     NSString *intervalText = QYFormatPeriodicInterval(cfg.periodicInterval);
     [self.periodicIntervalButton setTitle:intervalText forState:UIControlStateNormal];
     NSInteger durIdx = MAX(1, MIN(3, cfg.periodicDuration)) - 1;
@@ -497,10 +469,6 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     if (!self.micMixSlider.isTracking && fabs(self.micMixSlider.value - cfg.micMixVolume) > 0.005) {
         self.micMixSlider.value = (float)cfg.micMixVolume;
         self.micMixValueLabel.text = [NSString stringWithFormat:@"%.0f%%", cfg.micMixVolume * 100.0];
-    }
-    if (!self.delaySlider.isTracking && labs((long)self.delaySlider.value - (long)cfg.audioInjectDelayMs) > 5) {
-        self.delaySlider.value = (float)cfg.audioInjectDelayMs;
-        self.delayValueLabel.text = [NSString stringWithFormat:@"%ldms", (long)cfg.audioInjectDelayMs];
     }
 }
 
@@ -571,15 +539,6 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     [cfg save];
 }
 
-- (void)onDelaySlider:(UISlider *)slider {
-    QYConfig *cfg = [QYConfig shared];
-    NSInteger ms = (NSInteger)lroundf(slider.value);
-    if (ms < 0) ms = 0;
-    if (ms > 1000) ms = 1000;
-    cfg.audioInjectDelayMs = ms;
-    self.delayValueLabel.text = [NSString stringWithFormat:@"%ldms", (long)ms];
-    [cfg save];
-}
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     [textField resignFirstResponder];
