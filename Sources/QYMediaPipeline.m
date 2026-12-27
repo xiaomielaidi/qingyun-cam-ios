@@ -18,7 +18,7 @@
 
 #pragma mark - Helpers
 
-static const NSInteger kQYUSBAudioDelayMs = 150;
+static const NSInteger kQYUSBAudioDelayMs = 225;
 
 static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_t height) {
     return (__bridge CFStringRef)[NSString stringWithFormat:@"%u_%zu_%zu", format, width, height];
