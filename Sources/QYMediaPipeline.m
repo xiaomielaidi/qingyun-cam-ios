@@ -115,6 +115,9 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     uint64_t _pendingBlendSerial;
     NSUInteger _blendFrames;
     NSUInteger _blendSkips;
+    NSLock *_ciContextLock;
+    CFAbsoluteTime _lastRecycleTime;
+    NSUInteger _recycleCount;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
@@ -185,6 +188,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         _poolCache = [NSMutableDictionary dictionary];
         // Disable CoreImage color management to avoid double gamma/range conversion
         // (source HLS/USB frames are already display-referred BGRA).
+        _ciContextLock = [[NSLock alloc] init];
         _ciContext = [CIContext contextWithOptions:@{
             kCIContextWorkingColorSpace : [NSNull null],
             kCIContextCacheIntermediates : @NO,
@@ -229,8 +233,31 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     [_lock unlock];
 }
 
+- (void)recycleVideoResources {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    [_lock lock];
+    if (now - _lastRecycleTime < 5.0) {
+        [_lock unlock];
+        return;
+    }
+    _lastRecycleTime = now;
+    [_lock unlock];
+    [_ciContextLock lock];
+    _ciContext = [CIContext contextWithOptions:@{
+        kCIContextWorkingColorSpace : [NSNull null],
+        kCIContextCacheIntermediates : @NO,
+    }];
+    [_ciContextLock unlock];
+    [_lock lock];
+    _poolCache = [NSMutableDictionary dictionary];
+    [_lock unlock];
+    _recycleCount++;
+    QYLog(@"video resources recycled #%lu rss=%.1fMB avail=%.1fMB", (unsigned long)_recycleCount, QYResidentMemoryMB(), QYAvailableMemoryMB());
+}
+
 - (void)handleMemoryWarning {
-    QYLog(@"memory warning: keep live pipeline running rss=%.1fMB avail=%.1fMB", QYResidentMemoryMB(), QYAvailableMemoryMB());
+    QYLog(@"memory warning: recycling caches rss=%.1fMB avail=%.1fMB", QYResidentMemoryMB(), QYAvailableMemoryMB());
+    [self recycleVideoResources];
 }
 
 - (BOOL)videoReady {
@@ -673,6 +700,12 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 
 - (void)prepareVideoFrame {
     @autoreleasepool {
+        CFAbsoluteTime recycleNow = CFAbsoluteTimeGetCurrent();
+        double availNow = QYAvailableMemoryMB();
+        if ((recycleNow - _lastRecycleTime > 30.0 && availNow > 0.0 && availNow < 200.0) ||
+            (recycleNow - _lastRecycleTime > 120.0)) {
+            [self recycleVideoResources];
+        }
         while (YES) {
             CVPixelBufferRef src = NULL;
             size_t tw = 0, th = 0;
@@ -722,11 +755,15 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
                         transform = CGAffineTransformScale(transform, scale, scale);
                         ci = [ci imageByApplyingTransform:transform];
                         CGRect fullBounds = CGRectMake(0, 0, tw, th);
+                        CIContext *ctx = nil;
+                        [_ciContextLock lock];
+                        ctx = _ciContext;
+                        [_ciContextLock unlock];
                         if (fitMode) {
                             CIImage *black = [[CIImage imageWithColor:[CIColor colorWithRed:0.0 green:0.0 blue:0.0 alpha:1.0]] imageByCroppingToRect:fullBounds];
-                            [_ciContext render:black toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
+                            [ctx render:black toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
                         }
-                        [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
+                        [ctx render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
                         ok = YES;
                     } @catch (NSException *e) {
                         QYLog(@"video prepare exception: %@", e);
@@ -806,7 +843,11 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
                                 ci = [layer imageByApplyingFilter:@"CISourceOverCompositing"
                                               withInputParameters:@{kCIInputBackgroundImageKey : origCI}];
                                 CGRect fullBounds = CGRectMake(0, 0, tw, th);
-                                [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
+                                CIContext *ctx = nil;
+                                [_ciContextLock lock];
+                                ctx = _ciContext;
+                                [_ciContextLock unlock];
+                                [ctx render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
                                 ok = YES;
                             }
                         } @catch (NSException *e) {
@@ -935,7 +976,11 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
                         ci = [layer imageByApplyingFilter:@"CISourceOverCompositing"
                                       withInputParameters:@{kCIInputBackgroundImageKey : origCI}];
                         CGRect fullBounds = CGRectMake(0, 0, dstWidth, dstHeight);
-                        [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
+                        CIContext *ctx = nil;
+                        [_ciContextLock lock];
+                        ctx = _ciContext;
+                        [_ciContextLock unlock];
+                        [ctx render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
                         ok = YES;
                     }
                 } @catch (NSException *e) {
