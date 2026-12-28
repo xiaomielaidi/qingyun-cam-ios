@@ -1455,6 +1455,7 @@ static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 
 @interface QYTCPServer () {
     int _listenFd;
+    int _activeClientFd;
     BOOL _running;
     NSLock *_fdLock;
 }
@@ -1467,6 +1468,7 @@ static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
     if (self) {
         _port = port;
         _listenFd = -1;
+        _activeClientFd = -1;
         _fdLock = [[NSLock alloc] init];
     }
     return self;
@@ -1475,12 +1477,19 @@ static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
 - (void)start {
     if (_running) return;
     _running = YES;
+    [_fdLock lock];
+    _activeClientFd = -1;
+    [_fdLock unlock];
     [NSThread detachNewThreadSelector:@selector(acceptLoop) toTarget:self withObject:nil];
 }
 
 - (void)stop {
     _running = NO;
     [_fdLock lock];
+    if (_activeClientFd >= 0) {
+        shutdown(_activeClientFd, SHUT_RDWR);
+        _activeClientFd = -1;
+    }
     if (_listenFd >= 0) {
         shutdown(_listenFd, SHUT_RDWR);
         close(_listenFd);
@@ -1537,6 +1546,13 @@ static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
             tv.tv_sec = 1;
             tv.tv_usec = 0;
             setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            [_fdLock lock];
+            if (_activeClientFd >= 0 && _activeClientFd != client) {
+                shutdown(_activeClientFd, SHUT_RDWR);
+                QYLog(@"USB port %d: new client replaces old connection", _port);
+            }
+            _activeClientFd = client;
+            [_fdLock unlock];
             [NSThread detachNewThreadSelector:@selector(clientThread:) toTarget:self withObject:@(client)];
         }
         [_fdLock lock];
@@ -1591,8 +1607,15 @@ static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                 break;
             }
         }
+        BOOL wasActive = NO;
+        [_fdLock lock];
+        if (_activeClientFd == fd) {
+            _activeClientFd = -1;
+            wasActive = YES;
+        }
+        [_fdLock unlock];
         close(fd);
-        if (_onConnectionState) _onConnectionState(NO, peer);
+        if (wasActive && _onConnectionState) _onConnectionState(NO, peer);
     }
 }
 

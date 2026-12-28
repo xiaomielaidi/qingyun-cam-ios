@@ -215,6 +215,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
             if (strongSelf) {
                 strongSelf->_usbVideoConnected = connected;
                 strongSelf->_usbStatus = connected ? @"USB 画面通道已连接" : @"USB 等待电脑连接";
+                [strongSelf updateSources];
             }
         });
     };
@@ -231,6 +232,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
             if (strongSelf) {
                 strongSelf->_usbAudioConnected = connected;
                 if (connected && strongSelf->_usbStatus.length == 0) strongSelf->_usbStatus = @"USB 声音通道已连接";
+                [strongSelf updateSources];
             }
         });
     };
@@ -333,7 +335,8 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     QYConfig *cfg = [QYConfig shared];
     BOOL isLANMode = [cfg.transport isEqualToString:@"lan"] || [cfg.transport isEqualToString:@"auto"];
     BOOL isLocalMode = [cfg.transport isEqualToString:@"local"];
-    BOOL wantLAN = cfg.enabled && isLANMode;
+    BOOL autoWithUSB = [cfg.transport isEqualToString:@"auto"] && (_usbVideoConnected || _usbAudioConnected);
+    BOOL wantLAN = cfg.enabled && isLANMode && !autoWithUSB;
     NSURL *hlsURL = [cfg hlsURL];
     NSURL *audioURL = [cfg httpAudioURL];
     NSString *key = [NSString stringWithFormat:@"%d|%@|%@", wantLAN, hlsURL.absoluteString ?: @"", audioURL.absoluteString ?: @""];
