@@ -73,16 +73,18 @@ static NSString *QYTimestampString(void) {
 }
 
 void QYLog(NSString *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
-    va_end(args);
-    NSLog(@"[QingyunCam] %@", msg);
-    QYEnsureLogPaths();
-    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", QYTimestampString(), msg];
-    [gQYLogLock lock];
-    QYAppendLineToFile(gQYLogPath, line);
-    [gQYLogLock unlock];
+    @autoreleasepool {
+        va_list args;
+        va_start(args, fmt);
+        NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+        va_end(args);
+        NSLog(@"[QingyunCam] %@", msg);
+        QYEnsureLogPaths();
+        NSString *line = [NSString stringWithFormat:@"[%@] %@\n", QYTimestampString(), msg];
+        [gQYLogLock lock];
+        QYAppendLineToFile(gQYLogPath, line);
+        [gQYLogLock unlock];
+    }
 }
 
 static NSString *QYTailOfFile(NSString *path, NSUInteger maxChars) {

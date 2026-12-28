@@ -15,6 +15,16 @@
 #include <math.h>
 #include <sys/time.h>
 #include <stdlib.h>
+#import <mach/mach.h>
+
+static double QYResidentMemoryMB(void) {
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (double)info.resident_size / (1024.0 * 1024.0);
+    }
+    return -1.0;
+}
 
 #pragma mark - Helpers
 
@@ -139,7 +149,10 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         _poolCache = [NSMutableDictionary dictionary];
         // Disable CoreImage color management to avoid double gamma/range conversion
         // (source HLS/USB frames are already display-referred BGRA).
-        _ciContext = [CIContext contextWithOptions:@{ kCIContextWorkingColorSpace : [NSNull null] }];
+        _ciContext = [CIContext contextWithOptions:@{
+            kCIContextWorkingColorSpace : [NSNull null],
+            kCIContextCacheIntermediates : @NO,
+        }];
         _rgbColorSpace = CGColorSpaceCreateDeviceRGB();
     }
     return self;
@@ -495,7 +508,15 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     _audioRemainder = total - (double)consumedFrames;
     if (now - _lastAudioSyncLogTime > 5.0) {
         _lastAudioSyncLogTime = now;
-        QYLog(@"audio sync stats: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f underflows=%lu trims=%lu", (long)_audioSyncMode, bufferedFrames * 1000.0 / (double)QY_SOURCE_SAMPLE_RATE, _audioLastTargetMs, rate, (unsigned long)_audioUnderflows, (unsigned long)_audioEmergencyTrims);
+        NSInteger logMode = _audioSyncMode;
+        double logBufferedMs = bufferedFrames * 1000.0 / (double)QY_SOURCE_SAMPLE_RATE;
+        double logTargetMs = _audioLastTargetMs;
+        double logRate = rate;
+        NSUInteger logUnderflows = _audioUnderflows;
+        NSUInteger logTrims = _audioEmergencyTrims;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            QYLog(@"audio sync stats: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f underflows=%lu trims=%lu rss=%.1fMB", (long)logMode, logBufferedMs, logTargetMs, logRate, (unsigned long)logUnderflows, (unsigned long)logTrims, QYResidentMemoryMB());
+        });
     }
     [_lock unlock];
     for (NSUInteger i = 0; i < frames; i++) {
@@ -1778,9 +1799,11 @@ static void QYVTDecompressionOutputCallback(void *decompressionOutputRefCon,
                                              CMTime presentationTimeStamp,
                                              CMTime presentationDuration) {
     if (status != noErr || !imageBuffer) return;
-    QYH264Decoder *decoder = (__bridge QYH264Decoder *)decompressionOutputRefCon;
-    if (decoder.onPixelBuffer) {
-        decoder.onPixelBuffer(imageBuffer);
+    @autoreleasepool {
+        QYH264Decoder *decoder = (__bridge QYH264Decoder *)decompressionOutputRefCon;
+        if (decoder.onPixelBuffer) {
+            decoder.onPixelBuffer(imageBuffer);
+        }
     }
 }
 

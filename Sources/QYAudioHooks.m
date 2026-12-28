@@ -116,14 +116,16 @@ static void QYInstallTapOnBus(id self, SEL _cmd, AVAudioNodeBus bus, AVAudioFram
           NSStringFromClass([self class]), (unsigned)bus, (unsigned)bufferSize, isInput ? 1 : 0, format);
     AVAudioNodeTapBlock copied = [block copy];
     AVAudioNodeTapBlock wrapped = ^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-        if (isInput) {
-            @try {
-                QYMixAVAudioBuffer(buffer);
-            } @catch (NSException *e) {
-                QYLog(@"AVAudioEngine tap mix exception: %@", e);
+        @autoreleasepool {
+            if (isInput) {
+                @try {
+                    QYMixAVAudioBuffer(buffer);
+                } @catch (NSException *e) {
+                    QYLog(@"AVAudioEngine tap mix exception: %@", e);
+                }
             }
+            if (copied) copied(buffer, when);
         }
-        if (copied) copied(buffer, when);
     };
     origTap(self, _cmd, bus, bufferSize, format, wrapped);
 }
@@ -211,15 +213,17 @@ static void QYMixAudioQueueBuffer(QYAudioQueueContext *ctx, AudioQueueBufferRef 
 static void QYAudioQueueCallback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer,
                                  const AudioTimeStamp *inStartTime, UInt32 inNumberPacketDescriptions,
                                  const AudioStreamPacketDescription *inPacketDescs) {
-    QYAudioQueueContext *ctx = (__bridge QYAudioQueueContext *)inUserData;
-    if (!ctx) return;
-    @try {
-        QYMixAudioQueueBuffer(ctx, inBuffer);
-    } @catch (NSException *e) {
-        QYLog(@"AudioQueue mix exception: %@", e);
-    }
-    if (ctx.callback) {
-        ctx.callback(ctx.userData, inAQ, inBuffer, inStartTime, inNumberPacketDescriptions, inPacketDescs);
+    @autoreleasepool {
+        QYAudioQueueContext *ctx = (__bridge QYAudioQueueContext *)inUserData;
+        if (!ctx) return;
+        @try {
+            QYMixAudioQueueBuffer(ctx, inBuffer);
+        } @catch (NSException *e) {
+            QYLog(@"AudioQueue mix exception: %@", e);
+        }
+        if (ctx.callback) {
+            ctx.callback(ctx.userData, inAQ, inBuffer, inStartTime, inNumberPacketDescriptions, inPacketDescs);
+        }
     }
 }
 
@@ -338,20 +342,22 @@ static OSStatus QY_AudioUnitRender(AudioUnit inUnit, AudioUnitRenderActionFlags 
     if (!gOrigAudioUnitRender) return -50;
     OSStatus st = gOrigAudioUnitRender(inUnit, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
     if (st != noErr) return st;
-    if (!ioData || inNumberFrames == 0) return st;
-    if (inBusNumber < 32) {
-        uint32_t bit = 1u << inBusNumber;
-        if ((gQYLoggedAudioUnitBuses & bit) == 0) {
-            gQYLoggedAudioUnitBuses |= bit;
-            QYLog(@"AudioUnitRender call: unit=%p bus=%u frames=%u buffers=%u", inUnit,
-                  (unsigned)inBusNumber, (unsigned)inNumberFrames, (unsigned)ioData->mNumberBuffers);
+    @autoreleasepool {
+        if (!ioData || inNumberFrames == 0) return st;
+        if (inBusNumber < 32) {
+            uint32_t bit = 1u << inBusNumber;
+            if ((gQYLoggedAudioUnitBuses & bit) == 0) {
+                gQYLoggedAudioUnitBuses |= bit;
+                QYLog(@"AudioUnitRender call: unit=%p bus=%u frames=%u buffers=%u", inUnit,
+                      (unsigned)inBusNumber, (unsigned)inNumberFrames, (unsigned)ioData->mNumberBuffers);
+            }
         }
-    }
-    if (inBusNumber != 0) {
-        @try {
-            QYMixAudioUnitData(ioData, inNumberFrames, inBusNumber, inUnit);
-        } @catch (NSException *e) {
-            QYLog(@"AudioUnit mix exception: %@", e);
+        if (inBusNumber != 0) {
+            @try {
+                QYMixAudioUnitData(ioData, inNumberFrames, inBusNumber, inUnit);
+            } @catch (NSException *e) {
+                QYLog(@"AudioUnit mix exception: %@", e);
+            }
         }
     }
     return st;

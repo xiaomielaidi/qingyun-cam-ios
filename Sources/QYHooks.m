@@ -21,22 +21,24 @@ static const void *kQYAudioProxyKey = &kQYAudioProxyKey;
 @implementation QYVideoDelegateProxy
 
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
-    id delegate = self.originalDelegate;
-    CMSampleBufferRef replacement = NULL;
-    @try {
-        replacement = [[QYController shared] newVideoSampleBufferForOriginal:sampleBuffer];
-    } @catch (NSException *e) {
-        QYLog(@"substitute video exception: %@", e);
-    }
-    CMSampleBufferRef toSend = replacement ? replacement : sampleBuffer;
-    if ([delegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+    @autoreleasepool {
+        id delegate = self.originalDelegate;
+        CMSampleBufferRef replacement = NULL;
         @try {
-            [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+            replacement = [[QYController shared] newVideoSampleBufferForOriginal:sampleBuffer];
         } @catch (NSException *e) {
-            QYLog(@"host video delegate exception: %@", e);
+            QYLog(@"substitute video exception: %@", e);
         }
+        CMSampleBufferRef toSend = replacement ? replacement : sampleBuffer;
+        if ([delegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+            @try {
+                [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+            } @catch (NSException *e) {
+                QYLog(@"host video delegate exception: %@", e);
+            }
+        }
+        if (replacement) CFRelease(replacement);
     }
-    if (replacement) CFRelease(replacement);
 }
 
 
@@ -62,22 +64,24 @@ static const void *kQYAudioProxyKey = &kQYAudioProxyKey;
 @implementation QYAudioDelegateProxy
 
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
-    id delegate = self.originalDelegate;
-    CMSampleBufferRef replacement = NULL;
-    @try {
-        replacement = [[QYController shared] newAudioSampleBufferForOriginal:sampleBuffer];
-    } @catch (NSException *e) {
-        QYLog(@"substitute audio exception: %@", e);
-    }
-    CMSampleBufferRef toSend = replacement ? replacement : sampleBuffer;
-    if ([delegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+    @autoreleasepool {
+        id delegate = self.originalDelegate;
+        CMSampleBufferRef replacement = NULL;
         @try {
-            [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+            replacement = [[QYController shared] newAudioSampleBufferForOriginal:sampleBuffer];
         } @catch (NSException *e) {
-            QYLog(@"host audio delegate exception: %@", e);
+            QYLog(@"substitute audio exception: %@", e);
         }
+        CMSampleBufferRef toSend = replacement ? replacement : sampleBuffer;
+        if ([delegate respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+            @try {
+                [delegate captureOutput:output didOutputSampleBuffer:toSend fromConnection:connection];
+            } @catch (NSException *e) {
+                QYLog(@"host audio delegate exception: %@", e);
+            }
+        }
+        if (replacement) CFRelease(replacement);
     }
-    if (replacement) CFRelease(replacement);
 }
 
 
