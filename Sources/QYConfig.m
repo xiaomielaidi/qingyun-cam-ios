@@ -63,7 +63,7 @@ static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
         kQYKeyAudioMode        : @0,
         kQYKeyAudioFollowVideo : @YES,
         kQYKeyMicMixVolume     : @0.10,
-        kQYKeyAudioInjectDelay : @185,
+        kQYKeyAudioInjectDelay : @0,
     }];
     _enabled       = [d boolForKey:kQYKeyEnabled];
     _micEnabled    = [d boolForKey:kQYKeyMicEnabled];

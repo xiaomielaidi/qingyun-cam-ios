@@ -182,7 +182,9 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
             // Prepend delay with silence once; the normal consume path then stays real-time.
             [_audioBuffer appendData:[NSMutableData dataWithLength:holdBytes]];
         }
-        QYLog(@"USB audio delay configured: %ld ms (prefill silence, transport=%@)", (long)delayMs, cfg.transport ?: @"");
+        if (delayMs > 0) {
+            QYLog(@"USB audio delay configured: %ld ms (prefill silence, transport=%@)", (long)delayMs, cfg.transport ?: @"");
+        }
     }
     [_audioBuffer appendData:pcm];
     _lastAudioTime = CFAbsoluteTimeGetCurrent();

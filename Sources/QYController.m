@@ -101,8 +101,9 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     QYConfig *cfg = [QYConfig shared];
     cfg.enabled = NO;
     cfg.micEnabled = YES;
+    cfg.audioInjectDelayMs = 0;
     [cfg save];
-    QYLog(@"QYController start (enabled=off, mic=on default)");
+    QYLog(@"QYController start (enabled=off, mic=on default, audio delay=0)");
     dispatch_async(dispatch_get_main_queue(), ^{
         [self setupPreviewLink];
         [self updateUSBListeners];
