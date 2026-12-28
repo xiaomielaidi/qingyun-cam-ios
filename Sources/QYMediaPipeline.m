@@ -16,6 +16,15 @@
 #include <sys/time.h>
 #include <stdlib.h>
 #import <mach/mach.h>
+#import <os/proc.h>
+
+static double QYAvailableMemoryMB(void) {
+    if (@available(iOS 13.0, *)) {
+        size_t avail = os_proc_available_memory();
+        if (avail > 0) return (double)avail / (1024.0 * 1024.0);
+    }
+    return -1.0;
+}
 
 static double QYResidentMemoryMB(void) {
     mach_task_basic_info_data_t info;
@@ -97,11 +106,22 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     uint32_t _targetPixelFormat;
     NSUInteger _videoPoolPressureSkips;
     NSUInteger _videoConversionSkips;
+
+    dispatch_queue_t _blendQueue;
+    BOOL _blendBusy;
+    BOOL _blendPending;
+    CVPixelBufferRef _pendingBlendCamera;
+    CVPixelBufferRef _blendedFrame;
+    uint64_t _pendingBlendSerial;
+    NSUInteger _blendFrames;
+    NSUInteger _blendSkips;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
 - (void)scheduleVideoPrepare;
 - (void)prepareVideoFrame;
+- (void)scheduleBlend;
+- (void)processBlendFrames;
 @end
 
 static NSData *QYStripH264StartCode(NSData *data) {
@@ -161,6 +181,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         _audioLastRate = 1.0;
         _localLastMediaTime = NAN;
         _videoPrepareQueue = dispatch_queue_create("com.qingfeng.video.prepare", DISPATCH_QUEUE_SERIAL);
+        _blendQueue = dispatch_queue_create("com.qingfeng.video.blend", DISPATCH_QUEUE_SERIAL);
         _poolCache = [NSMutableDictionary dictionary];
         // Disable CoreImage color management to avoid double gamma/range conversion
         // (source HLS/USB frames are already display-referred BGRA).
@@ -176,6 +197,8 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 - (void)dealloc {
     if (_latestVideo) CVPixelBufferRelease(_latestVideo);
     if (_preparedSource) CVPixelBufferRelease(_preparedSource);
+    if (_pendingBlendCamera) CVPixelBufferRelease(_pendingBlendCamera);
+    if (_blendedFrame) CVPixelBufferRelease(_blendedFrame);
     if (_rgbColorSpace) CGColorSpaceRelease(_rgbColorSpace);
     if (_pixelTransferSession) CFRelease(_pixelTransferSession);
 }
@@ -197,10 +220,23 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     [_lock lock];
     if (_latestVideo) { CVPixelBufferRelease(_latestVideo); _latestVideo = NULL; }
     if (_preparedSource) { CVPixelBufferRelease(_preparedSource); _preparedSource = NULL; }
+    if (_pendingBlendCamera) { CVPixelBufferRelease(_pendingBlendCamera); _pendingBlendCamera = NULL; }
+    if (_blendedFrame) { CVPixelBufferRelease(_blendedFrame); _blendedFrame = NULL; }
     _lastVideoTime = 0;
     _preparedSourceSerial = 0;
     _latestVideoSerial++;
+    _blendPending = NO;
     [_lock unlock];
+}
+
+- (void)handleMemoryWarning {
+    [_lock lock];
+    if (_preparedSource) { CVPixelBufferRelease(_preparedSource); _preparedSource = NULL; }
+    if (_pendingBlendCamera) { CVPixelBufferRelease(_pendingBlendCamera); _pendingBlendCamera = NULL; }
+    if (_blendedFrame) { CVPixelBufferRelease(_blendedFrame); _blendedFrame = NULL; }
+    _poolCache = [NSMutableDictionary dictionary];
+    [_lock unlock];
+    QYLog(@"memory warning: released video caches rss=%.1fMB avail=%.1fMB", QYResidentMemoryMB(), QYAvailableMemoryMB());
 }
 
 - (BOOL)videoReady {
@@ -537,8 +573,9 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         NSUInteger logTrims = _audioEmergencyTrims;
         NSUInteger logVideoSkips = _videoConversionSkips;
         NSUInteger logPoolSkips = _videoPoolPressureSkips;
+        NSUInteger logBlendSkips = _blendSkips;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            QYLog(@"audio sync stats: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f underflows=%lu trims=%lu videoSkips=%lu poolSkips=%lu rss=%.1fMB", (long)logMode, logBufferedMs, logTargetMs, logRate, (unsigned long)logUnderflows, (unsigned long)logTrims, (unsigned long)logVideoSkips, (unsigned long)logPoolSkips, QYResidentMemoryMB());
+            QYLog(@"audio sync stats: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f underflows=%lu trims=%lu videoSkips=%lu poolSkips=%lu blendSkips=%lu rss=%.1fMB avail=%.1fMB", (long)logMode, logBufferedMs, logTargetMs, logRate, (unsigned long)logUnderflows, (unsigned long)logTrims, (unsigned long)logVideoSkips, (unsigned long)logPoolSkips, (unsigned long)logBlendSkips, QYResidentMemoryMB(), QYAvailableMemoryMB());
         });
     }
     [_lock unlock];
@@ -728,6 +765,91 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     }
 }
 
+- (void)scheduleBlend {
+    [_lock lock];
+    if (_blendBusy) {
+        _blendPending = YES;
+        [_lock unlock];
+        return;
+    }
+    _blendBusy = YES;
+    _blendPending = NO;
+    [_lock unlock];
+    dispatch_async(_blendQueue, ^{
+        [self processBlendFrames];
+    });
+}
+
+- (void)processBlendFrames {
+    @autoreleasepool {
+        while (YES) {
+            CVPixelBufferRef cam = NULL;
+            CVPixelBufferRef obs = NULL;
+            size_t tw = 0, th = 0;
+            [_lock lock];
+            _blendPending = NO;
+            tw = _targetWidth;
+            th = _targetHeight;
+            if (_pendingBlendCamera) {
+                cam = _pendingBlendCamera;
+                _pendingBlendCamera = NULL;
+            }
+            if (_preparedSource) obs = CVPixelBufferRetain(_preparedSource);
+            [_lock unlock];
+            if (cam && obs && tw > 0 && th > 0) {
+                QYConfig *cfg = [QYConfig shared];
+                if (cfg.blendEnabled) {
+                    CVPixelBufferRef work = [self copyPixelBufferForFormat:kCVPixelFormatType_32BGRA width:tw height:th];
+                    if (work) {
+                        BOOL ok = NO;
+                        @try {
+                            @autoreleasepool {
+                                CIImage *ci = [CIImage imageWithCVPixelBuffer:obs options:@{kCIImageColorSpace : [NSNull null]}];
+                                CIImage *origCI = [CIImage imageWithCVPixelBuffer:cam options:@{kCIImageColorSpace : [NSNull null]}];
+                                double opacity = MAX(0.0, MIN(1.0, cfg.blendOpacity));
+                                CIImage *layer = [ci imageByApplyingFilter:@"CIColorMatrix"
+                                                       withInputParameters:@{@"inputAVector" : [CIVector vectorWithX:0 Y:0 Z:0 W:opacity]}];
+                                ci = [layer imageByApplyingFilter:@"CISourceOverCompositing"
+                                              withInputParameters:@{kCIInputBackgroundImageKey : origCI}];
+                                CGRect fullBounds = CGRectMake(0, 0, tw, th);
+                                [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
+                                ok = YES;
+                            }
+                        } @catch (NSException *e) {
+                            QYLog(@"video async blend exception: %@", e);
+                        }
+                        if (ok) {
+                            [_lock lock];
+                            if (_latestVideo != NULL) {
+                                if (_blendedFrame) CVPixelBufferRelease(_blendedFrame);
+                                _blendedFrame = work;
+                                work = NULL;
+                                _blendFrames++;
+                            }
+                            [_lock unlock];
+                        } else {
+                            __sync_fetch_and_add(&_blendSkips, 1);
+                        }
+                        if (work) CVPixelBufferRelease(work);
+                    } else {
+                        __sync_fetch_and_add(&_blendSkips, 1);
+                    }
+                }
+            }
+            if (cam) CVPixelBufferRelease(cam);
+            if (obs) CVPixelBufferRelease(obs);
+            [_lock lock];
+            BOOL pending = _blendPending && _pendingBlendCamera != NULL;
+            if (!pending) {
+                _blendBusy = NO;
+                [_lock unlock];
+                break;
+            }
+            [_lock unlock];
+        }
+    }
+}
+
 - (CMSampleBufferRef)newVideoSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED {
     if (!original) return NULL;
     QYConfig *cfg = [QYConfig shared];
@@ -794,41 +916,27 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         CVPixelBufferRelease(prepared);
         return NULL;
     }
-    CVPixelBufferRef work = NULL;
+    CVPixelBufferRef transferSrc = prepared;
     if (cfg.blendEnabled) {
-        work = [self copyPixelBufferForFormat:kCVPixelFormatType_32BGRA width:dstWidth height:dstHeight];
-        if (!work) {
+        CVPixelBufferRetain(origImage);
+        [_lock lock];
+        if (_pendingBlendCamera) CVPixelBufferRelease(_pendingBlendCamera);
+        _pendingBlendCamera = origImage;
+        _pendingBlendSerial++;
+        _blendPending = YES;
+        CVPixelBufferRef blended = _blendedFrame ? CVPixelBufferRetain(_blendedFrame) : NULL;
+        [_lock unlock];
+        [self scheduleBlend];
+        if (!blended) {
             CVPixelBufferRelease(prepared);
             return NULL;
         }
-        BOOL ok = NO;
-        @try {
-            @autoreleasepool {
-                CIImage *ci = [CIImage imageWithCVPixelBuffer:prepared options:@{kCIImageColorSpace : [NSNull null]}];
-                CIImage *origCI = [CIImage imageWithCVPixelBuffer:origImage options:@{kCIImageColorSpace : [NSNull null]}];
-                double opacity = MAX(0.0, MIN(1.0, cfg.blendOpacity));
-                CIImage *layer = [ci imageByApplyingFilter:@"CIColorMatrix"
-                                       withInputParameters:@{@"inputAVector" : [CIVector vectorWithX:0 Y:0 Z:0 W:opacity]}];
-                ci = [layer imageByApplyingFilter:@"CISourceOverCompositing"
-                              withInputParameters:@{kCIInputBackgroundImageKey : origCI}];
-                CGRect fullBounds = CGRectMake(0, 0, dstWidth, dstHeight);
-                [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
-                ok = YES;
-            }
-        } @catch (NSException *e) {
-            QYLog(@"video blend exception: %@", e);
-        }
-        if (!ok) {
-            CVPixelBufferRelease(work);
-            CVPixelBufferRelease(prepared);
-            __sync_fetch_and_add(&_videoConversionSkips, 1);
-            return NULL;
-        }
+        CVPixelBufferRelease(prepared);
+        transferSrc = blended;
     }
-    CVPixelBufferRef transferSrc = work ? work : prepared;
     OSStatus ts = VTPixelTransferSessionTransferImage(_pixelTransferSession, transferSrc, origImage);
-    if (work) CVPixelBufferRelease(work);
-    CVPixelBufferRelease(prepared);
+    if (cfg.blendEnabled) CVPixelBufferRelease(transferSrc);
+    else CVPixelBufferRelease(prepared);
     if (ts != noErr) {
         if (!_loggedTransferFail) {
             _loggedTransferFail = YES;

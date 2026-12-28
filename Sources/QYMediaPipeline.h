@@ -21,6 +21,7 @@ typedef NS_ENUM(NSInteger, QYAudioSyncMode) {
 - (void)setLANAudioTargetDelay:(double)seconds;
 - (void)setLocalAudioPCMData:(NSData *)pcm startPTS:(double)startPTS loops:(BOOL)loops;
 - (void)setLocalVideoClockPTS:(double)pts hostTime:(double)hostTime rate:(double)rate generation:(NSUInteger)generation;
+- (void)handleMemoryWarning;
 
 - (void)setLatestVideoPixelBuffer:(CVPixelBufferRef)pixelBuffer;
 - (void)resetVideo;
