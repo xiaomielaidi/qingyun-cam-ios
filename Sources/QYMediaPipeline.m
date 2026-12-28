@@ -59,6 +59,22 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     double _audioLastRate;
     double _audioLastBufferedMs;
     double _audioLastTargetMs;
+
+    NSData *_localPCMData;
+    double _localPCMStartPTS;
+    BOOL _localPCMHasAudio;
+    BOOL _localLoop;
+    BOOL _localClockValid;
+    double _localClockPTS;
+    double _localClockHostTime;
+    double _localClockRate;
+    NSUInteger _localClockGeneration;
+    double _localLastMediaTime;
+    float _localLastOutput;
+    float _localFadeFrom;
+    NSUInteger _localFadeRemaining;
+    NSUInteger _localFadeTotal;
+    BOOL _loggedLocalSync;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
@@ -119,6 +135,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         _audioSyncMode = QYAudioSyncModeUSB;
         _audioLANLockedDelay = 1.0;
         _audioLastRate = 1.0;
+        _localLastMediaTime = NAN;
         _poolCache = [NSMutableDictionary dictionary];
         // Disable CoreImage color management to avoid double gamma/range conversion
         // (source HLS/USB frames are already display-referred BGRA).
@@ -219,6 +236,39 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     [_lock unlock];
 }
 
+- (void)setLocalAudioPCMData:(NSData *)pcm startPTS:(double)startPTS loops:(BOOL)loops {
+    NSData *copy = pcm.length >= 2 ? [pcm copy] : nil;
+    if (copy.length & 1) copy = [copy subdataWithRange:NSMakeRange(0, copy.length & ~(NSUInteger)1)];
+    [_lock lock];
+    _localPCMData = copy;
+    _localPCMHasAudio = (copy.length >= 2);
+    _localPCMStartPTS = isfinite(startPTS) ? startPTS : 0.0;
+    _localLoop = loops;
+    _audioSyncMode = QYAudioSyncModeLocal;
+    _localLastMediaTime = NAN;
+    _localFadeRemaining = 0;
+    _localFadeTotal = 0;
+    _localLastOutput = 0.0f;
+    _localFadeFrom = 0.0f;
+    _loggedLocalSync = NO;
+    [_lock unlock];
+    QYLog(@"local audio PCM loaded: %lu bytes startPTS=%.3f loops=%d", (unsigned long)copy.length, _localPCMStartPTS, loops ? 1 : 0);
+}
+
+- (void)setLocalVideoClockPTS:(double)pts hostTime:(double)hostTime rate:(double)rate generation:(NSUInteger)generation {
+    if (!isfinite(pts) || !isfinite(hostTime) || !isfinite(rate)) return;
+    [_lock lock];
+    _localClockPTS = pts;
+    _localClockHostTime = hostTime;
+    _localClockRate = rate;
+    _localClockGeneration = generation;
+    _localClockValid = YES;
+    if (_audioSyncMode != QYAudioSyncModeLocal) {
+        _audioSyncMode = QYAudioSyncModeLocal;
+    }
+    [_lock unlock];
+}
+
 - (void)appendAudioPCM:(NSData *)pcm {
     if (pcm.length == 0) return;
     NSUInteger usable = pcm.length & ~(NSUInteger)1;
@@ -252,19 +302,125 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     _audioLastRate = 1.0;
     _audioLastBufferedMs = 0;
     _audioLastTargetMs = 0;
+    _localPCMData = nil;
+    _localPCMHasAudio = NO;
+    _localPCMStartPTS = 0;
+    _localClockValid = NO;
+    _localClockPTS = 0;
+    _localClockHostTime = 0;
+    _localClockRate = 0;
+    _localClockGeneration = 0;
+    _localLastMediaTime = NAN;
+    _localLastOutput = 0.0f;
+    _localFadeFrom = 0.0f;
+    _localFadeRemaining = 0;
+    _localFadeTotal = 0;
+    _loggedLocalSync = NO;
     [_lock unlock];
 }
 
 - (BOOL)audioReady {
     [_lock lock];
-    BOOL ready = (_audioBytesReceived > 0) && (CFAbsoluteTimeGetCurrent() - _lastAudioTime < 3.0);
+    BOOL ready;
+    if (_audioSyncMode == QYAudioSyncModeLocal) {
+        ready = _localPCMHasAudio && _localClockValid;
+    } else {
+        ready = (_audioBytesReceived > 0) && (CFAbsoluteTimeGetCurrent() - _lastAudioTime < 3.0);
+    }
     [_lock unlock];
     return ready;
+}
+
+- (BOOL)qyRenderLocalFloatFrames:(NSUInteger)frames sampleRate:(double)sampleRate into:(float *)out {
+    [_lock lock];
+    if (!_localPCMHasAudio || !_localClockValid || !_localPCMData) {
+        [_lock unlock];
+        return YES;
+    }
+    NSData *pcm = _localPCMData;
+    const int16_t *samples = (const int16_t *)pcm.bytes;
+    NSUInteger totalFrames = pcm.length / sizeof(int16_t);
+    if (totalFrames < 2) {
+        [_lock unlock];
+        return YES;
+    }
+    double now = CFAbsoluteTimeGetCurrent();
+    double clockPTS = _localClockPTS;
+    double clockHost = _localClockHostTime;
+    double clockRate = _localClockRate;
+    double startPTS = _localPCMStartPTS;
+    BOOL loops = _localLoop;
+    if (clockRate <= 0.0001) {
+        _localLastMediaTime = NAN;
+        _localLastOutput = 0.0f;
+        _localFadeRemaining = 0;
+        _localFadeTotal = 0;
+        [_lock unlock];
+        return YES;
+    }
+    if (now - clockHost > 3.0) {
+        [_lock unlock];
+        return YES;
+    }
+    double mediaNow = clockPTS + (now - clockHost) * clockRate;
+    NSUInteger fadeTotal = (NSUInteger)MAX(1.0, lround(sampleRate * 0.003));
+    if (!isfinite(_localLastMediaTime) || fabs(mediaNow - _localLastMediaTime) > 0.1) {
+        _localFadeFrom = _localLastOutput;
+        _localFadeRemaining = fadeTotal;
+        _localFadeTotal = fadeTotal;
+    }
+    NSUInteger fadeRemain = _localFadeRemaining;
+    NSUInteger fadeDenom = _localFadeTotal ? _localFadeTotal : 1;
+    float fadeFrom = _localFadeFrom;
+    double total = (double)totalFrames;
+    double stepMedia = clockRate / sampleRate;
+    double media = mediaNow;
+    for (NSUInteger i = 0; i < frames; i++) {
+        double pos = (media - startPTS) * (double)QY_SOURCE_SAMPLE_RATE;
+        double s = 0.0;
+        if (loops) {
+            pos = fmod(pos, total);
+            if (pos < 0.0) pos += total;
+            NSUInteger idx = (NSUInteger)floor(pos);
+            double frac = pos - (double)idx;
+            NSUInteger idx1 = (idx + 1) % totalFrames;
+            double a = (double)samples[idx];
+            double b = (double)samples[idx1];
+            s = (a + (b - a) * frac) / 32768.0;
+        } else if (pos >= 0.0 && pos < total - 1.0) {
+            NSUInteger idx = (NSUInteger)floor(pos);
+            double frac = pos - (double)idx;
+            double a = (double)samples[idx];
+            double b = (double)samples[idx + 1];
+            s = (a + (b - a) * frac) / 32768.0;
+        }
+        if (fadeRemain > 0) {
+            double t = (double)fadeRemain / (double)fadeDenom;
+            double blended = s * (1.0 - t) + (double)fadeFrom * t;
+            s = blended;
+            fadeRemain--;
+        }
+        out[i] = (float)s;
+        media += stepMedia;
+    }
+    _localLastMediaTime = media;
+    _localLastOutput = out[frames - 1];
+    _localFadeRemaining = fadeRemain;
+    if (fadeRemain == 0) _localFadeFrom = _localLastOutput;
+    if (!_loggedLocalSync) {
+        _loggedLocalSync = YES;
+        QYLog(@"local audio sync active: clockPTS=%.3f hostNow=%.3f rate=%.2f pcmFrames=%lu", clockPTS, clockHost, clockRate, (unsigned long)totalFrames);
+    }
+    [_lock unlock];
+    return YES;
 }
 
 - (BOOL)renderOBSFloatFrames:(NSUInteger)frames sampleRate:(double)sampleRate into:(float *)out {
     if (frames == 0 || !out || sampleRate < 8000.0 || sampleRate > 192000.0) return NO;
     memset(out, 0, frames * sizeof(float));
+    if (_audioSyncMode == QYAudioSyncModeLocal) {
+        return [self qyRenderLocalFloatFrames:frames sampleRate:sampleRate into:out];
+    }
     [_lock lock];
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (_audioBytesReceived == 0 || _lastAudioTime <= 0 || (now - _lastAudioTime > 3.0)) {
@@ -947,18 +1103,39 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     CFAbsoluteTime _lastPlayAttempt;
     BOOL _restartScheduled;
     BOOL _loggedFirstFrame;
+    NSURLSession *_clockSession;
+    NSURLSessionDataTask *_clockTask;
+    NSLock *_clockLock;
+    CFAbsoluteTime _clockLastPoll;
+    double _hlsServerNowEpoch;
+    double _hlsReceivedHost;
+    double _hlsEndDate;
+    double _hlsTargetDuration;
+    BOOL _hlsDiscontinuity;
+    BOOL _hlsClockValid;
+    NSInteger _hlsLastMediaSequence;
+    double _lanSampleValue;
+    NSUInteger _lanSampleCount;
+    double _lanCommittedDelay;
+    BOOL _lanCommitted;
 }
 - (void)setupPlayer;
 - (void)teardownPlayer;
 - (void)onTick:(CADisplayLink *)link;
 - (void)scheduleRestart;
+- (void)pollHLSClock;
+- (void)updateLANClockCalibration;
 @end
 
 @implementation QYHLSVideoSource
 
 - (instancetype)initWithURL:(NSURL *)url {
     self = [super init];
-    if (self) _url = url;
+    if (self) {
+        _url = url;
+        _clockLock = [[NSLock alloc] init];
+        _hlsLastMediaSequence = -1;
+    }
     return self;
 }
 
@@ -980,6 +1157,14 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     _restartScheduled = NO;
     [self teardownPlayer];
     if (!_running || !_url) return;
+    [_clockLock lock];
+    _hlsClockValid = NO;
+    _hlsLastMediaSequence = -1;
+    _lanSampleCount = 0;
+    _lanCommitted = NO;
+    _clockLastPoll = 0;
+    [_clockLock unlock];
+    [[QYMediaPipeline shared] setAudioSyncMode:QYAudioSyncModeLAN];
     NSDictionary *assetOpts = @{ AVURLAssetPreferPreciseDurationAndTimingKey : @NO };
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:_url options:assetOpts];
     _item = [AVPlayerItem playerItemWithAsset:asset];
@@ -1000,6 +1185,10 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 }
 
 - (void)teardownPlayer {
+    [_clockTask cancel];
+    _clockTask = nil;
+    [_clockSession invalidateAndCancel];
+    _clockSession = nil;
     if (_output && _item) { [_item removeOutput:_output]; }
     [_player pause];
     _player = nil;
@@ -1023,6 +1212,11 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         _lastPlayAttempt = now;
         [_player play];
     }
+    if (now - _clockLastPoll >= 2.0) {
+        _clockLastPoll = now;
+        [self pollHLSClock];
+    }
+    [self updateLANClockCalibration];
     CFTimeInterval hostTime = CACurrentMediaTime();
     CMTime itemTime = [_output itemTimeForHostTime:hostTime];
     if (!CMTIME_IS_VALID(itemTime)) return;
@@ -1036,6 +1230,173 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
             }
             if (_onPixelBuffer) _onPixelBuffer(pb);
             CVPixelBufferRelease(pb);
+        }
+    }
+}
+
+- (void)pollHLSClock {
+    if (!_running || !_url) return;
+    if (!_clockSession) {
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 3.0;
+        cfg.timeoutIntervalForResource = 4.0;
+        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        _clockSession = [NSURLSession sessionWithConfiguration:cfg];
+    }
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:_url
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:3.0];
+    [req setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
+    NSUInteger gen = _generation;
+    __weak typeof(self) weakSelf = self;
+    [_clockTask cancel];
+    _clockTask = [_clockSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        QYHLSVideoSource *ss = weakSelf;
+        if (!ss || ss->_generation != gen) return;
+        if (error || !data || data.length == 0) return;
+        double serverNow = [[NSDate date] timeIntervalSince1970];
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+            NSString *dateStr = http.allHeaderFields[@"Date"] ?: http.allHeaderFields[@"date"];
+            if ([dateStr isKindOfClass:[NSString class]]) {
+                NSDateFormatter *df = [[NSDateFormatter alloc] init];
+                df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+                df.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+                df.dateFormat = @"EEE, dd MMM yyyy HH:mm:ss zzz";
+                NSDate *date = [df dateFromString:(NSString *)dateStr];
+                if (date) serverNow = date.timeIntervalSince1970;
+            }
+        }
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!text) return;
+        double targetDuration = 0.0;
+        double lastPDT = NAN;
+        double accum = 0.0;
+        double endDate = NAN;
+        BOOL havePDT = NO;
+        NSInteger mediaSeq = -1;
+        for (NSString *rawLine in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+            NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if ([line hasPrefix:@"#EXT-X-TARGETDURATION:"]) {
+                targetDuration = [[line substringFromIndex:22] doubleValue];
+            } else if ([line hasPrefix:@"#EXT-X-MEDIA-SEQUENCE:"]) {
+                mediaSeq = [[line substringFromIndex:22] integerValue];
+            } else if ([line hasPrefix:@"#EXT-X-PROGRAM-DATE-TIME:"]) {
+                NSString *ds = [[line substringFromIndex:25] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                NSDate *date = nil;
+                if (@available(iOS 10.0, *)) {
+                    static NSISO8601DateFormatter *iso = nil;
+                    static dispatch_once_t onceToken;
+                    dispatch_once(&onceToken, ^{ iso = [[NSISO8601DateFormatter alloc] init]; });
+                    date = [iso dateFromString:ds];
+                }
+                if (!date) {
+                    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+                    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+                    df.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+                    df.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss.SSSZZZZZ";
+                    date = [df dateFromString:ds];
+                }
+                if (date) {
+                    lastPDT = date.timeIntervalSince1970;
+                    accum = 0.0;
+                    havePDT = YES;
+                }
+            } else if ([line hasPrefix:@"#EXTINF:"]) {
+                NSString *rest = [line substringFromIndex:8];
+                NSRange comma = [rest rangeOfString:@","];
+                NSString *num = (comma.location != NSNotFound) ? [rest substringToIndex:comma.location] : rest;
+                double dur = [num doubleValue];
+                if (havePDT && dur > 0.0) accum += dur;
+            }
+        }
+        if (havePDT && isfinite(lastPDT)) endDate = lastPDT + accum;
+        if (!(targetDuration > 0.0)) targetDuration = 2.0;
+        double receivedHost = CACurrentMediaTime();
+        BOOL discontinuity = NO;
+        [ss->_clockLock lock];
+        if (ss->_hlsLastMediaSequence >= 0 && mediaSeq >= 0 && mediaSeq < ss->_hlsLastMediaSequence) discontinuity = YES;
+        ss->_hlsServerNowEpoch = serverNow;
+        ss->_hlsReceivedHost = receivedHost;
+        ss->_hlsEndDate = endDate;
+        ss->_hlsTargetDuration = targetDuration;
+        ss->_hlsDiscontinuity = discontinuity;
+        ss->_hlsClockValid = YES;
+        ss->_hlsLastMediaSequence = mediaSeq;
+        [ss->_clockLock unlock];
+    }];
+    [_clockTask resume];
+}
+
+- (void)updateLANClockCalibration {
+    if (!_item || !_player) return;
+    double serverNowEpoch = 0.0, receivedHost = 0.0, endDate = NAN, targetDuration = 2.0;
+    BOOL valid = NO, discontinuity = NO;
+    [_clockLock lock];
+    valid = _hlsClockValid;
+    serverNowEpoch = _hlsServerNowEpoch;
+    receivedHost = _hlsReceivedHost;
+    endDate = _hlsEndDate;
+    targetDuration = _hlsTargetDuration;
+    discontinuity = _hlsDiscontinuity;
+    [_clockLock unlock];
+    if (!valid) return;
+    double nowHost = CACurrentMediaTime();
+    double serverNow = serverNowEpoch + (nowHost - receivedHost);
+    double delay = NAN;
+    NSString *source = @"";
+    NSDate *currentDate = _item.currentDate;
+    if (currentDate) {
+        double candidate = serverNow - currentDate.timeIntervalSince1970;
+        if (isfinite(candidate) && candidate >= 0.12 && candidate <= 15.0) {
+            delay = candidate;
+            source = @"节目日期+服务器时钟";
+        }
+    }
+    if (!isfinite(delay)) {
+        NSArray *ranges = _item.seekableTimeRanges;
+        if (ranges.count > 0) {
+            CMTimeRange range = [ranges.lastObject CMTimeRangeValue];
+            CMTime end = CMTimeRangeGetEnd(range);
+            CMTime cur = _player.currentTime;
+            if (CMTIME_IS_VALID(end) && CMTIME_IS_VALID(cur)) {
+                double behind = CMTimeGetSeconds(end) - CMTimeGetSeconds(cur);
+                if (isfinite(behind) && behind >= 0.0 && behind <= 15.0) {
+                    double extra = 0.0;
+                    if (isfinite(endDate)) {
+                        extra = serverNow - endDate;
+                        if (!isfinite(extra) || extra < 0.0 || extra > 15.0) extra = 0.0;
+                    } else {
+                        extra = targetDuration;
+                    }
+                    double candidate = behind + extra;
+                    if (candidate >= 0.12 && candidate <= 15.0) {
+                        delay = candidate;
+                        source = @"可寻址范围+HLS清单估算";
+                    }
+                }
+            }
+        }
+    }
+    if (!isfinite(delay)) return;
+    if (discontinuity) {
+        _lanSampleCount = 1;
+        _lanSampleValue = delay;
+        return;
+    }
+    if (_lanSampleCount > 0 && fabs(delay - _lanSampleValue) <= 0.1) {
+        _lanSampleCount++;
+        _lanSampleValue = _lanSampleValue + (delay - _lanSampleValue) * 0.25;
+    } else {
+        _lanSampleCount = 1;
+        _lanSampleValue = delay;
+    }
+    if (_lanSampleCount >= 3) {
+        if (!_lanCommitted || fabs(_lanSampleValue - _lanCommittedDelay) > 0.1) {
+            _lanCommittedDelay = _lanSampleValue;
+            _lanCommitted = YES;
+            [[QYMediaPipeline shared] setLANAudioTargetDelay:_lanCommittedDelay];
+            QYLog(@"LAN sync locked: delay=%.3fs source=%@", _lanCommittedDelay, source);
         }
     }
 }
@@ -1085,6 +1446,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     NSUInteger _generation;
     volatile BOOL _audioStop;
     NSUInteger _audioGeneration;
+    NSUInteger _clockGeneration;
 }
 - (void)setupPlayer;
 - (void)teardownPlayer;
@@ -1126,6 +1488,8 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         if (_onStatus) _onStatus(@"本地视频文件不存在");
         return;
     }
+    _clockGeneration++;
+    [[QYMediaPipeline shared] setAudioSyncMode:QYAudioSyncModeLocal];
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:_url options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
     _item = [AVPlayerItem playerItemWithAsset:asset];
     NSDictionary *pbAttrs = @{
@@ -1143,9 +1507,11 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
                                                                       queue:[NSOperationQueue mainQueue]
                                                                  usingBlock:^(NSNotification * _Nonnull note) {
         QYLocalVideoSource *strongSelf = weakSelf;
-        if (strongSelf && strongSelf->_running && strongSelf.loops) {
+        if (strongSelf && strongSelf->_running && strongSelf->loops) {
+            strongSelf->_clockGeneration++;
             [strongSelf->_player seekToTime:kCMTimeZero];
             [strongSelf->_player play];
+            [[QYMediaPipeline shared] setLocalVideoClockPTS:0.0 hostTime:CACurrentMediaTime() rate:strongSelf->_player.rate generation:strongSelf->_clockGeneration];
         }
     }];
     [_player play];
@@ -1188,77 +1554,59 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
             AVLinearPCMIsBigEndianKey : @NO,
             AVLinearPCMIsNonInterleaved : @NO,
         };
-        BOOL loggedError = NO;
-        while (!_audioStop && _running && gen == _audioGeneration) {
+        NSError *error = nil;
+        AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
+        if (!reader) {
+            QYLog(@"local audio reader init failed: %@", error.localizedDescription);
+            return;
+        }
+        AVAssetReaderTrackOutput *out = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:settings];
+        out.alwaysCopiesSampleData = NO;
+        if (![reader canAddOutput:out]) {
+            QYLog(@"local audio reader cannot add output");
+            return;
+        }
+        [reader addOutput:out];
+        if (![reader startReading]) {
+            QYLog(@"local audio reader start failed: %@", reader.error.localizedDescription);
+            return;
+        }
+        NSMutableData *allPCM = [NSMutableData data];
+        double firstPTS = NAN;
+        while (!_audioStop && _running && gen == _audioGeneration && reader.status == AVAssetReaderStatusReading) {
             @autoreleasepool {
-                NSError *error = nil;
-                AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
-                if (!reader) {
-                    if (!loggedError) {
-                        loggedError = YES;
-                        QYLog(@"local audio reader init failed: %@", error.localizedDescription);
+                CMSampleBufferRef sb = [out copyNextSampleBuffer];
+                if (!sb) break;
+                if (isnan(firstPTS)) {
+                    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+                    if (CMTIME_IS_VALID(pts)) firstPTS = CMTimeGetSeconds(pts);
+                }
+                CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
+                if (bb) {
+                    size_t totalLen = 0;
+                    char *dataPtr = NULL;
+                    if (CMBlockBufferGetDataPointer(bb, 0, NULL, &totalLen, &dataPtr) == kCMBlockBufferNoErr && dataPtr && totalLen >= 2) {
+                        totalLen &= ~(size_t)1;
+                        if (totalLen > 0) [allPCM appendBytes:dataPtr length:totalLen];
                     }
-                    break;
                 }
-                AVAssetReaderTrackOutput *out = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:settings];
-                out.alwaysCopiesSampleData = NO;
-                if (![reader canAddOutput:out]) {
-                    if (!loggedError) {
-                        loggedError = YES;
-                        QYLog(@"local audio reader cannot add output");
-                    }
-                    break;
-                }
-                [reader addOutput:out];
-                if (![reader startReading]) {
-                    if (!loggedError) {
-                        loggedError = YES;
-                        QYLog(@"local audio reader start failed: %@", reader.error.localizedDescription);
-                    }
-                    break;
-                }
-                CFAbsoluteTime startTime = CFAbsoluteTimeGetCurrent();
-                NSUInteger totalBytes = 0;
-                BOOL gotAny = NO;
-                while (!_audioStop && _running && gen == _audioGeneration && reader.status == AVAssetReaderStatusReading) {
-                    CMSampleBufferRef sb = [out copyNextSampleBuffer];
-                    if (!sb) break;
-                    CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
-                    if (bb) {
-                        size_t totalLen = 0;
-                        char *dataPtr = NULL;
-                        if (CMBlockBufferGetDataPointer(bb, 0, NULL, &totalLen, &dataPtr) == kCMBlockBufferNoErr && dataPtr && totalLen >= 2) {
-                            totalLen &= ~(size_t)1;
-                            if (totalLen > 0) {
-                                if (_onAudioPCM) {
-                                    _onAudioPCM([NSData dataWithBytes:dataPtr length:totalLen]);
-                                }
-                                gotAny = YES;
-                                totalBytes += totalLen;
-                                double target = startTime + (double)totalBytes / 96000.0;
-                                while (!_audioStop && _running && gen == _audioGeneration) {
-                                    double remain = target - CFAbsoluteTimeGetCurrent();
-                                    if (remain <= 0.005) break;
-                                    usleep((useconds_t)(MIN(remain, 0.05) * 1000000.0));
-                                }
-                            }
-                        }
-                    }
-                    CFRelease(sb);
-                }
-                AVAssetReaderStatus st = reader.status;
-                if (st == AVAssetReaderStatusFailed && !loggedError) {
-                    loggedError = YES;
-                    QYLog(@"local audio reader failed: %@", reader.error.localizedDescription);
-                }
-                [reader cancelReading];
-                out = nil;
-                reader = nil;
-                if (!_loops) break;
-                if (!gotAny) break;
-                if (st == AVAssetReaderStatusFailed) break;
+                CFRelease(sb);
             }
         }
+        AVAssetReaderStatus st = reader.status;
+        if (st == AVAssetReaderStatusFailed) {
+            QYLog(@"local audio reader failed: %@", reader.error.localizedDescription);
+        }
+        [reader cancelReading];
+        out = nil;
+        reader = nil;
+        if (_audioStop || !_running || gen != _audioGeneration) return;
+        if (allPCM.length == 0) {
+            QYLog(@"local video audio empty or undecodable: %@", url.lastPathComponent);
+            return;
+        }
+        if (isnan(firstPTS)) firstPTS = 0.0;
+        [[QYMediaPipeline shared] setLocalAudioPCMData:allPCM startPTS:firstPTS loops:_loops];
     }
 }
 
@@ -1278,6 +1626,10 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 - (void)onTick:(CADisplayLink *)link {
     if (!_running || !_output || !_player) return;
     CFTimeInterval hostTime = CACurrentMediaTime();
+    CMTime playerTime = _player.currentTime;
+    double pts = CMTIME_IS_VALID(playerTime) ? CMTimeGetSeconds(playerTime) : 0.0;
+    double rate = _player.rate;
+    [[QYMediaPipeline shared] setLocalVideoClockPTS:pts hostTime:hostTime rate:rate generation:_clockGeneration];
     CMTime itemTime = [_output itemTimeForHostTime:hostTime];
     if (!CMTIME_IS_VALID(itemTime)) return;
     if ([_output hasNewPixelBufferForItemTime:itemTime]) {
