@@ -85,9 +85,23 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     NSUInteger _localFadeRemaining;
     NSUInteger _localFadeTotal;
     BOOL _loggedLocalSync;
+
+    dispatch_queue_t _videoPrepareQueue;
+    BOOL _videoPreparing;
+    BOOL _videoPreparePending;
+    CVPixelBufferRef _preparedSource;
+    uint64_t _latestVideoSerial;
+    uint64_t _preparedSourceSerial;
+    size_t _targetWidth;
+    size_t _targetHeight;
+    uint32_t _targetPixelFormat;
+    NSUInteger _videoPoolPressureSkips;
+    NSUInteger _videoConversionSkips;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
+- (void)scheduleVideoPrepare;
+- (void)prepareVideoFrame;
 @end
 
 static NSData *QYStripH264StartCode(NSData *data) {
@@ -146,6 +160,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         _audioLANLockedDelay = 1.0;
         _audioLastRate = 1.0;
         _localLastMediaTime = NAN;
+        _videoPrepareQueue = dispatch_queue_create("com.qingfeng.video.prepare", DISPATCH_QUEUE_SERIAL);
         _poolCache = [NSMutableDictionary dictionary];
         // Disable CoreImage color management to avoid double gamma/range conversion
         // (source HLS/USB frames are already display-referred BGRA).
@@ -160,6 +175,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 
 - (void)dealloc {
     if (_latestVideo) CVPixelBufferRelease(_latestVideo);
+    if (_preparedSource) CVPixelBufferRelease(_preparedSource);
     if (_rgbColorSpace) CGColorSpaceRelease(_rgbColorSpace);
     if (_pixelTransferSession) CFRelease(_pixelTransferSession);
 }
@@ -172,13 +188,18 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     _latestVideo = pixelBuffer;
     _lastVideoTime = CFAbsoluteTimeGetCurrent();
     _videoFrameCounter++;
+    _latestVideoSerial++;
     [_lock unlock];
+    [self scheduleVideoPrepare];
 }
 
 - (void)resetVideo {
     [_lock lock];
     if (_latestVideo) { CVPixelBufferRelease(_latestVideo); _latestVideo = NULL; }
+    if (_preparedSource) { CVPixelBufferRelease(_preparedSource); _preparedSource = NULL; }
     _lastVideoTime = 0;
+    _preparedSourceSerial = 0;
+    _latestVideoSerial++;
     [_lock unlock];
 }
 
@@ -514,8 +535,10 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         double logRate = rate;
         NSUInteger logUnderflows = _audioUnderflows;
         NSUInteger logTrims = _audioEmergencyTrims;
+        NSUInteger logVideoSkips = _videoConversionSkips;
+        NSUInteger logPoolSkips = _videoPoolPressureSkips;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            QYLog(@"audio sync stats: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f underflows=%lu trims=%lu rss=%.1fMB", (long)logMode, logBufferedMs, logTargetMs, logRate, (unsigned long)logUnderflows, (unsigned long)logTrims, QYResidentMemoryMB());
+            QYLog(@"audio sync stats: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f underflows=%lu trims=%lu videoSkips=%lu poolSkips=%lu rss=%.1fMB", (long)logMode, logBufferedMs, logTargetMs, logRate, (unsigned long)logUnderflows, (unsigned long)logTrims, (unsigned long)logVideoSkips, (unsigned long)logPoolSkips, QYResidentMemoryMB());
         });
     }
     [_lock unlock];
@@ -585,13 +608,124 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 
     CVPixelBufferRef pb = NULL;
     if (pool) {
-        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
+        NSDictionary *aux = @{ (id)kCVPixelBufferPoolAllocationThresholdKey : @4 };
+        CVReturn cr = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool,
+                                                                          (__bridge CFDictionaryRef)aux, &pb);
         CVPixelBufferPoolRelease(pool);
+        if (cr == kCVReturnWouldExceedAllocationThreshold) {
+            __sync_fetch_and_add(&_videoPoolPressureSkips, 1);
+            return NULL;
+        }
+        if (cr != kCVReturnSuccess) return NULL;
     } else {
-        CVPixelBufferCreate(kCFAllocatorDefault, width, height, format,
-                            (__bridge CFDictionaryRef)attrs, &pb);
+        CVReturn cr = CVPixelBufferCreate(kCFAllocatorDefault, width, height, format,
+                                          (__bridge CFDictionaryRef)attrs, &pb);
+        if (cr != kCVReturnSuccess) return NULL;
     }
     return pb;
+}
+
+- (void)scheduleVideoPrepare {
+    [_lock lock];
+    if (_videoPreparing) {
+        _videoPreparePending = YES;
+        [_lock unlock];
+        return;
+    }
+    _videoPreparing = YES;
+    _videoPreparePending = NO;
+    [_lock unlock];
+    dispatch_async(_videoPrepareQueue, ^{
+        [self prepareVideoFrame];
+    });
+}
+
+- (void)prepareVideoFrame {
+    @autoreleasepool {
+        while (YES) {
+            CVPixelBufferRef src = NULL;
+            size_t tw = 0, th = 0;
+            uint64_t serial = 0;
+            [_lock lock];
+            _videoPreparePending = NO;
+            tw = _targetWidth;
+            th = _targetHeight;
+            if (_latestVideo && tw > 0 && th > 0 && (CFAbsoluteTimeGetCurrent() - _lastVideoTime < 3.0)) {
+                src = CVPixelBufferRetain(_latestVideo);
+                serial = _latestVideoSerial;
+            }
+            [_lock unlock];
+            if (src) {
+                size_t srcWidth = CVPixelBufferGetWidth(src);
+                size_t srcHeight = CVPixelBufferGetHeight(src);
+                CVPixelBufferRef work = [self copyPixelBufferForFormat:kCVPixelFormatType_32BGRA width:tw height:th];
+                if (work && srcWidth > 0 && srcHeight > 0) {
+                    CVBufferSetAttachment(work, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+                    CVBufferSetAttachment(work, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+                    CVBufferSetAttachment(work, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+                    QYConfig *cfg = [QYConfig shared];
+                    BOOL ok = NO;
+                    @try {
+                        CIImage *ci = [CIImage imageWithCVPixelBuffer:src options:@{kCIImageColorSpace : [NSNull null]}];
+                        CGFloat workWidth = (CGFloat)srcWidth;
+                        CGFloat workHeight = (CGFloat)srcHeight;
+                        if (cfg.mirror) {
+                            ci = [ci imageByApplyingTransform:CGAffineTransformMakeScale(-1.0, 1.0)];
+                            ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(workWidth, 0.0)];
+                        }
+                        NSInteger rotation = ((cfg.rotation % 360) + 360) % 360;
+                        if (rotation != 0) {
+                            CGFloat radians = (CGFloat)rotation * (CGFloat)M_PI / 180.0f;
+                            ci = [ci imageByApplyingTransform:CGAffineTransformMakeRotation(radians)];
+                            CGRect ext = ci.extent;
+                            ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
+                            workWidth = ext.size.width;
+                            workHeight = ext.size.height;
+                        }
+                        BOOL fitMode = [cfg.transport isEqualToString:@"local"] && cfg.localDisplayMode == 0;
+                        double scale = fitMode ? MIN((double)tw / (double)workWidth, (double)th / (double)workHeight)
+                                               : MAX((double)tw / (double)workWidth, (double)th / (double)workHeight);
+                        double tx = ((double)tw - (double)workWidth * scale) * 0.5;
+                        double ty = ((double)th - (double)workHeight * scale) * 0.5;
+                        CGAffineTransform transform = CGAffineTransformMakeTranslation(tx, ty);
+                        transform = CGAffineTransformScale(transform, scale, scale);
+                        ci = [ci imageByApplyingTransform:transform];
+                        CGRect fullBounds = CGRectMake(0, 0, tw, th);
+                        if (fitMode) {
+                            CIImage *black = [[CIImage imageWithColor:[CIColor colorWithRed:0.0 green:0.0 blue:0.0 alpha:1.0]] imageByCroppingToRect:fullBounds];
+                            [_ciContext render:black toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
+                        }
+                        [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
+                        ok = YES;
+                    } @catch (NSException *e) {
+                        QYLog(@"video prepare exception: %@", e);
+                    }
+                    if (ok) {
+                        [_lock lock];
+                        if (serial >= _latestVideoSerial) {
+                            if (_preparedSource) CVPixelBufferRelease(_preparedSource);
+                            _preparedSource = work;
+                            work = NULL;
+                            _preparedSourceSerial = serial;
+                        }
+                        [_lock unlock];
+                    } else {
+                        __sync_fetch_and_add(&_videoConversionSkips, 1);
+                    }
+                }
+                if (work) CVPixelBufferRelease(work);
+                CVPixelBufferRelease(src);
+            }
+            [_lock lock];
+            BOOL pending = _videoPreparePending && _latestVideo != NULL && _targetWidth > 0 && _targetHeight > 0;
+            if (!pending) {
+                _videoPreparing = NO;
+                [_lock unlock];
+                break;
+            }
+            [_lock unlock];
+        }
+    }
 }
 
 - (CMSampleBufferRef)newVideoSampleBufferForOriginal:(CMSampleBufferRef)original CF_RETURNS_RETAINED {
@@ -609,84 +743,46 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         double elapsed = MAX(0.0, now - _periodicEpoch);
         double cycles = floor(elapsed / (double)interval);
         double phase = elapsed - cycles * (double)interval;
-        // Original: 每隔 interval 显示 duration 秒真实镜头；首次先等待完整 interval
         if (cycles >= 1.0 && phase < (double)duration) return NULL;
     } else {
         _wasPeriodicEnabled = NO;
     }
-    CVPixelBufferRef src = [self copyLatestVideoBuffer];
-    if (!src) return NULL;
-
     CVImageBufferRef origImage = CMSampleBufferGetImageBuffer(original);
-    if (!origImage) { CVPixelBufferRelease(src); return NULL; }
-
+    if (!origImage) return NULL;
     size_t dstWidth = CVPixelBufferGetWidth(origImage);
     size_t dstHeight = CVPixelBufferGetHeight(origImage);
     uint32_t dstFormat = CVPixelBufferGetPixelFormatType(origImage);
-    size_t srcWidth = CVPixelBufferGetWidth(src);
-    size_t srcHeight = CVPixelBufferGetHeight(src);
-    if (!_loggedFirstVideoConvert) {
-        _loggedFirstVideoConvert = YES;
-        QYLog(@"video substitute request: orig format=%u %zux%zu, src %zux%zu", dstFormat, dstWidth, dstHeight, srcWidth, srcHeight);
+    if (dstWidth == 0 || dstHeight == 0) return NULL;
+    BOOL targetChanged = NO;
+    CVPixelBufferRef prepared = NULL;
+    [_lock lock];
+    if (_targetWidth != dstWidth || _targetHeight != dstHeight || _targetPixelFormat != dstFormat) {
+        _targetWidth = dstWidth;
+        _targetHeight = dstHeight;
+        _targetPixelFormat = dstFormat;
+        if (_preparedSource) {
+            CVPixelBufferRelease(_preparedSource);
+            _preparedSource = NULL;
+        }
+        targetChanged = YES;
     }
-    if (dstWidth == 0 || dstHeight == 0 || srcWidth == 0 || srcHeight == 0) {
-        CVPixelBufferRelease(src);
+    if (_preparedSource) prepared = CVPixelBufferRetain(_preparedSource);
+    uint64_t preparedSerial = _preparedSourceSerial;
+    uint64_t latestSerial = _latestVideoSerial;
+    [_lock unlock];
+    if (targetChanged) {
+        if (!_loggedFirstVideoConvert) {
+            _loggedFirstVideoConvert = YES;
+            QYLog(@"video target lock: orig format=%u %zux%zu", dstFormat, dstWidth, dstHeight);
+        }
+        [self scheduleVideoPrepare];
+    }
+    if (!prepared) return NULL;
+    if (preparedSerial + 90 < latestSerial) {
+        CVPixelBufferRelease(prepared);
+        __sync_fetch_and_add(&_videoConversionSkips, 1);
         return NULL;
     }
-
-    CVPixelBufferRef work = [self copyPixelBufferForFormat:kCVPixelFormatType_32BGRA width:dstWidth height:dstHeight];
-    if (!work) { CVPixelBufferRelease(src); return NULL; }
-    CVBufferSetAttachment(work, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(work, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(work, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-
-    @try {
-        CIImage *ci = [CIImage imageWithCVPixelBuffer:src options:@{kCIImageColorSpace : [NSNull null]}];
-        CGFloat workWidth = (CGFloat)srcWidth;
-        CGFloat workHeight = (CGFloat)srcHeight;
-        if (cfg.mirror) {
-            ci = [ci imageByApplyingTransform:CGAffineTransformMakeScale(-1.0, 1.0)];
-            ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(workWidth, 0.0)];
-        }
-        NSInteger rotation = ((cfg.rotation % 360) + 360) % 360;
-        if (rotation != 0) {
-            CGFloat radians = (CGFloat)rotation * (CGFloat)M_PI / 180.0f;
-            ci = [ci imageByApplyingTransform:CGAffineTransformMakeRotation(radians)];
-            CGRect ext = ci.extent;
-            ci = [ci imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
-            workWidth = ext.size.width;
-            workHeight = ext.size.height;
-        }
-        BOOL fitMode = [cfg.transport isEqualToString:@"local"] && cfg.localDisplayMode == 0;
-        double scale = fitMode ? MIN((double)dstWidth / (double)workWidth, (double)dstHeight / (double)workHeight)
-                               : MAX((double)dstWidth / (double)workWidth, (double)dstHeight / (double)workHeight);
-        double tx = ((double)dstWidth - (double)workWidth * scale) * 0.5;
-        double ty = ((double)dstHeight - (double)workHeight * scale) * 0.5;
-        CGAffineTransform transform = CGAffineTransformMakeTranslation(tx, ty);
-        transform = CGAffineTransformScale(transform, scale, scale);
-        ci = [ci imageByApplyingTransform:transform];
-        CGRect fullBounds = CGRectMake(0, 0, dstWidth, dstHeight);
-        if (fitMode) {
-            CIImage *black = [[CIImage imageWithColor:[CIColor colorWithRed:0.0 green:0.0 blue:0.0 alpha:1.0]] imageByCroppingToRect:fullBounds];
-            [_ciContext render:black toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
-        }
-        if (cfg.blendEnabled && origImage) {
-            double opacity = MAX(0.0, MIN(1.0, cfg.blendOpacity));
-            CIImage *origCI = [CIImage imageWithCVPixelBuffer:origImage options:@{kCIImageColorSpace : [NSNull null]}];
-            CIImage *layer = [ci imageByApplyingFilter:@"CIColorMatrix"
-                                   withInputParameters:@{@"inputAVector" : [CIVector vectorWithX:0 Y:0 Z:0 W:opacity]}];
-            ci = [layer imageByApplyingFilter:@"CISourceOverCompositing"
-                          withInputParameters:@{kCIInputBackgroundImageKey : origCI}];
-        }
-        [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
-    } @catch (NSException *e) {
-        QYLog(@"video convert exception: %@", e);
-        CVPixelBufferRelease(work);
-        CVPixelBufferRelease(src);
-        return NULL;
-    }
-    CVPixelBufferRelease(src);
-
     if (!_pixelTransferSession) {
         OSStatus ts = VTPixelTransferSessionCreate(kCFAllocatorDefault, &_pixelTransferSession);
         if (ts != noErr) {
@@ -695,14 +791,44 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         }
     }
     if (!_pixelTransferSession) {
-        CVPixelBufferRelease(work);
+        CVPixelBufferRelease(prepared);
         return NULL;
     }
-    // Write converted BGRA frame directly into the original camera pixel buffer.
-    // Returning NULL makes the proxy pass the original CMSampleBuffer through unchanged,
-    // preserving its format description extensions and sample attachments (camera intrinsics etc).
-    OSStatus ts = VTPixelTransferSessionTransferImage(_pixelTransferSession, work, origImage);
-    CVPixelBufferRelease(work);
+    CVPixelBufferRef work = NULL;
+    if (cfg.blendEnabled) {
+        work = [self copyPixelBufferForFormat:kCVPixelFormatType_32BGRA width:dstWidth height:dstHeight];
+        if (!work) {
+            CVPixelBufferRelease(prepared);
+            return NULL;
+        }
+        BOOL ok = NO;
+        @try {
+            @autoreleasepool {
+                CIImage *ci = [CIImage imageWithCVPixelBuffer:prepared options:@{kCIImageColorSpace : [NSNull null]}];
+                CIImage *origCI = [CIImage imageWithCVPixelBuffer:origImage options:@{kCIImageColorSpace : [NSNull null]}];
+                double opacity = MAX(0.0, MIN(1.0, cfg.blendOpacity));
+                CIImage *layer = [ci imageByApplyingFilter:@"CIColorMatrix"
+                                       withInputParameters:@{@"inputAVector" : [CIVector vectorWithX:0 Y:0 Z:0 W:opacity]}];
+                ci = [layer imageByApplyingFilter:@"CISourceOverCompositing"
+                              withInputParameters:@{kCIInputBackgroundImageKey : origCI}];
+                CGRect fullBounds = CGRectMake(0, 0, dstWidth, dstHeight);
+                [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
+                ok = YES;
+            }
+        } @catch (NSException *e) {
+            QYLog(@"video blend exception: %@", e);
+        }
+        if (!ok) {
+            CVPixelBufferRelease(work);
+            CVPixelBufferRelease(prepared);
+            __sync_fetch_and_add(&_videoConversionSkips, 1);
+            return NULL;
+        }
+    }
+    CVPixelBufferRef transferSrc = work ? work : prepared;
+    OSStatus ts = VTPixelTransferSessionTransferImage(_pixelTransferSession, transferSrc, origImage);
+    if (work) CVPixelBufferRelease(work);
+    CVPixelBufferRelease(prepared);
     if (ts != noErr) {
         if (!_loggedTransferFail) {
             _loggedTransferFail = YES;
@@ -712,7 +838,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     }
     if (!_loggedFirstVideoReplace) {
         _loggedFirstVideoReplace = YES;
-        QYLog(@"first video replacement frame: in-place orig format=%u %zux%zu (BGRA work -> VTPixelTransfer, original sample buffer kept)", dstFormat, dstWidth, dstHeight);
+        QYLog(@"first video replacement frame: in-place orig format=%u %zux%zu (async prepared -> VTPixelTransfer, original sample buffer kept)", dstFormat, dstWidth, dstHeight);
     }
     return NULL;
 }

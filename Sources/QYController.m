@@ -26,6 +26,9 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     NSString *_localStatus;
     NSString *_usbStatus;
     BOOL _usbFPSOptimized;
+    BOOL _usbFrameRateOverridden;
+    CMTime _usbOriginalMinFrameDuration;
+    CMTime _usbOriginalMaxFrameDuration;
     BOOL _loggedFirstUSBPacket;
     BOOL _loggedFirstUSBFrame;
     BOOL _loggedFirstUSBAudio;
@@ -246,6 +249,18 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     [_audioServer stop];
     _videoServer = nil;
     _audioServer = nil;
+    if (_usbFrameRateOverridden) {
+        AVCaptureDevice *videoDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+        if (videoDevice) {
+            NSError *error = nil;
+            if ([videoDevice lockForConfiguration:&error]) {
+                if (CMTIME_IS_VALID(_usbOriginalMinFrameDuration)) videoDevice.activeVideoMinFrameDuration = _usbOriginalMinFrameDuration;
+                if (CMTIME_IS_VALID(_usbOriginalMaxFrameDuration)) videoDevice.activeVideoMaxFrameDuration = _usbOriginalMaxFrameDuration;
+                [videoDevice unlockForConfiguration];
+            }
+        }
+        _usbFrameRateOverridden = NO;
+    }
 }
 
 - (BOOL)usbTransportActive {
@@ -451,6 +466,11 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
     if (!supports30) return;
     NSError *error = nil;
     if ([device lockForConfiguration:&error]) {
+        if (!_usbFrameRateOverridden) {
+            _usbOriginalMinFrameDuration = device.activeVideoMinFrameDuration;
+            _usbOriginalMaxFrameDuration = device.activeVideoMaxFrameDuration;
+            _usbFrameRateOverridden = YES;
+        }
         CMTime fps = CMTimeMake(1, 30);
         device.activeVideoMinFrameDuration = fps;
         device.activeVideoMaxFrameDuration = fps;
