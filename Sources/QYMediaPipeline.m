@@ -115,9 +115,6 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     uint64_t _pendingBlendSerial;
     NSUInteger _blendFrames;
     NSUInteger _blendSkips;
-    CFAbsoluteTime _lastAvailCheck;
-    double _lastAvailMB;
-    BOOL _loggedLowMemory;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
@@ -233,13 +230,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
 }
 
 - (void)handleMemoryWarning {
-    [_lock lock];
-    if (_preparedSource) { CVPixelBufferRelease(_preparedSource); _preparedSource = NULL; }
-    if (_pendingBlendCamera) { CVPixelBufferRelease(_pendingBlendCamera); _pendingBlendCamera = NULL; }
-    if (_blendedFrame) { CVPixelBufferRelease(_blendedFrame); _blendedFrame = NULL; }
-    _poolCache = [NSMutableDictionary dictionary];
-    [_lock unlock];
-    QYLog(@"memory warning: released video caches rss=%.1fMB avail=%.1fMB", QYResidentMemoryMB(), QYAvailableMemoryMB());
+    QYLog(@"memory warning: keep live pipeline running rss=%.1fMB avail=%.1fMB", QYResidentMemoryMB(), QYAvailableMemoryMB());
 }
 
 - (BOOL)videoReady {
@@ -919,22 +910,8 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         CVPixelBufferRelease(prepared);
         return NULL;
     }
-    CFAbsoluteTime availNow = CFAbsoluteTimeGetCurrent();
-    if (availNow - _lastAvailCheck >= 1.0) {
-        _lastAvailCheck = availNow;
-        _lastAvailMB = QYAvailableMemoryMB();
-    }
-    if (_lastAvailMB > 0.0 && _lastAvailMB < 35.0) {
-        if (!_loggedLowMemory) {
-            _loggedLowMemory = YES;
-            QYLog(@"low available memory %.1fMB: temporarily keeping original camera", _lastAvailMB);
-        }
-        CVPixelBufferRelease(prepared);
-        return NULL;
-    }
-    BOOL allowBlend = cfg.blendEnabled && !(_lastAvailMB > 0.0 && _lastAvailMB < 70.0);
     CVPixelBufferRef transferSrc = prepared;
-    if (allowBlend) {
+    if (cfg.blendEnabled) {
         CVPixelBufferRetain(origImage);
         [_lock lock];
         if (_pendingBlendCamera) CVPixelBufferRelease(_pendingBlendCamera);
@@ -945,6 +922,42 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         [_lock unlock];
         [self scheduleBlend];
         if (!blended) {
+            CVPixelBufferRef work = [self copyPixelBufferForFormat:kCVPixelFormatType_32BGRA width:dstWidth height:dstHeight];
+            BOOL ok = NO;
+            if (work) {
+                @try {
+                    @autoreleasepool {
+                        CIImage *ci = [CIImage imageWithCVPixelBuffer:prepared options:@{kCIImageColorSpace : [NSNull null]}];
+                        CIImage *origCI = [CIImage imageWithCVPixelBuffer:origImage options:@{kCIImageColorSpace : [NSNull null]}];
+                        double opacity = MAX(0.0, MIN(1.0, cfg.blendOpacity));
+                        CIImage *layer = [ci imageByApplyingFilter:@"CIColorMatrix"
+                                               withInputParameters:@{@"inputAVector" : [CIVector vectorWithX:0 Y:0 Z:0 W:opacity]}];
+                        ci = [layer imageByApplyingFilter:@"CISourceOverCompositing"
+                                      withInputParameters:@{kCIInputBackgroundImageKey : origCI}];
+                        CGRect fullBounds = CGRectMake(0, 0, dstWidth, dstHeight);
+                        [_ciContext render:ci toCVPixelBuffer:work bounds:fullBounds colorSpace:NULL];
+                        ok = YES;
+                    }
+                } @catch (NSException *e) {
+                    QYLog(@"video fallback blend exception: %@", e);
+                }
+            }
+            if (ok && work) {
+                OSStatus fbTs = VTPixelTransferSessionTransferImage(_pixelTransferSession, work, origImage);
+                if (fbTs != noErr && !_loggedTransferFail) {
+                    _loggedTransferFail = YES;
+                    QYLog(@"fallback VTPixelTransferSessionTransferImage failed: %d", (int)fbTs);
+                }
+                CVPixelBufferRelease(work);
+                CVPixelBufferRelease(prepared);
+                return NULL;
+            }
+            if (work) CVPixelBufferRelease(work);
+            OSStatus obTs = VTPixelTransferSessionTransferImage(_pixelTransferSession, prepared, origImage);
+            if (obTs != noErr && !_loggedTransferFail) {
+                _loggedTransferFail = YES;
+                QYLog(@"fallback VTPixelTransferSessionTransferImage failed: %d", (int)obTs);
+            }
             CVPixelBufferRelease(prepared);
             return NULL;
         }
@@ -952,7 +965,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         transferSrc = blended;
     }
     OSStatus ts = VTPixelTransferSessionTransferImage(_pixelTransferSession, transferSrc, origImage);
-    if (allowBlend) CVPixelBufferRelease(transferSrc);
+    if (cfg.blendEnabled) CVPixelBufferRelease(transferSrc);
     else CVPixelBufferRelease(prepared);
     if (ts != noErr) {
         if (!_loggedTransferFail) {
