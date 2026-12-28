@@ -1507,7 +1507,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
                                                                       queue:[NSOperationQueue mainQueue]
                                                                  usingBlock:^(NSNotification * _Nonnull note) {
         QYLocalVideoSource *strongSelf = weakSelf;
-        if (strongSelf && strongSelf->_running && strongSelf->loops) {
+        if (strongSelf && strongSelf->_running && strongSelf->_loops) {
             strongSelf->_clockGeneration++;
             [strongSelf->_player seekToTime:kCMTimeZero];
             [strongSelf->_player play];
