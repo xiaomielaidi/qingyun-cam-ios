@@ -47,9 +47,18 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     BOOL _loggedFirstAudioReplace;
     BOOL _loggedFirstAudioFormat;
     BOOL _loggedTransferFail;
-    BOOL _audioDelayPrepared;
-    NSUInteger _audioPreparedHoldBytes;
-    BOOL _loggedUSBAudioDelay;
+    QYAudioSyncMode _audioSyncMode;
+    BOOL _audioPlayoutPrimed;
+    BOOL _loggedAudioPrimed;
+    BOOL _loggedAudioUnderflow;
+    NSUInteger _audioUnderflows;
+    NSUInteger _audioEmergencyTrims;
+    double _audioLANLockedDelay;
+    BOOL _audioLANCalibrated;
+    CFAbsoluteTime _lastAudioSyncLogTime;
+    double _audioLastRate;
+    double _audioLastBufferedMs;
+    double _audioLastTargetMs;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
@@ -107,6 +116,9 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     if (self) {
         _lock = [[NSLock alloc] init];
         _audioBuffer = [NSMutableData data];
+        _audioSyncMode = QYAudioSyncModeUSB;
+        _audioLANLockedDelay = 1.0;
+        _audioLastRate = 1.0;
         _poolCache = [NSMutableDictionary dictionary];
         // Disable CoreImage color management to avoid double gamma/range conversion
         // (source HLS/USB frames are already display-referred BGRA).
@@ -158,97 +170,184 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     return [NSString stringWithFormat:@"%zux%zu 共%lu帧 (%.1fs前)", w, h, (unsigned long)frames, age];
 }
 
-- (void)appendAudioPCM:(NSData *)pcm {
-    if (pcm.length == 0) return;
-    QYConfig *cfg = [QYConfig shared];
-    NSInteger delayMs = cfg.audioInjectDelayMs;
-    if (delayMs < 0) delayMs = 0;
-    if (delayMs > 5000) delayMs = 5000;
-    NSUInteger holdBytes = 0;
-    if ([cfg.transport isEqualToString:@"usb"]) {
-        holdBytes = (NSUInteger)delayMs * 96; // 48k mono s16le = 96 bytes/ms
+- (double)qyAudioTargetDelaySeconds {
+    if (_audioSyncMode == QYAudioSyncModeUSB) return 0.2;
+    if (_audioSyncMode == QYAudioSyncModeLAN) {
+        double d = _audioLANLockedDelay;
+        if (d < 0.12) d = 0.12;
+        if (d > 15.0) d = 15.0;
+        return d;
+    }
+    return 0.2;
+}
+
+- (void)setAudioSyncMode:(QYAudioSyncMode)mode {
+    if (mode != QYAudioSyncModeUSB && mode != QYAudioSyncModeLocal && mode != QYAudioSyncModeLAN) {
+        mode = QYAudioSyncModeUSB;
     }
     [_lock lock];
-    if (_audioDelayPrepared && _audioPreparedHoldBytes != holdBytes) {
-        // Delay changed while running: drop current buffer and re-prime with new delay.
-        [_audioBuffer setLength:0];
+    if (_audioSyncMode != mode) {
+        _audioSyncMode = mode;
+        _audioPlayoutPrimed = NO;
         _audioRemainder = 0;
-        _audioDelayPrepared = NO;
-    }
-    if (!_audioDelayPrepared) {
-        _audioDelayPrepared = YES;
-        _audioPreparedHoldBytes = holdBytes;
-        if (holdBytes > 0 && _audioBuffer.length == 0) {
-            // Prepend delay with silence once; the normal consume path then stays real-time.
-            [_audioBuffer appendData:[NSMutableData dataWithLength:holdBytes]];
-        }
-        if (delayMs > 0) {
-            QYLog(@"USB audio delay configured: %ld ms (prefill silence, transport=%@)", (long)delayMs, cfg.transport ?: @"");
-        }
-    }
-    [_audioBuffer appendData:pcm];
-    _lastAudioTime = CFAbsoluteTimeGetCurrent();
-    _audioBytesReceived += pcm.length;
-    NSUInteger maxBytes = holdBytes + 192000;
-    if (_audioBuffer.length > maxBytes) {
-        NSUInteger drop = _audioBuffer.length - (holdBytes + 96000);
-        [_audioBuffer replaceBytesInRange:NSMakeRange(0, drop) withBytes:NULL length:0];
+        _loggedAudioPrimed = NO;
+        _loggedAudioUnderflow = NO;
+        QYLog(@"audio sync mode=%ld target=%.0fms", (long)_audioSyncMode, [self qyAudioTargetDelaySeconds] * 1000.0);
     }
     [_lock unlock];
-    [[QYAudioMonitor shared] appendPCM:pcm];
+}
+
+- (void)setLANAudioTargetDelay:(double)seconds {
+    if (!isfinite(seconds)) return;
+    if (seconds < 0.12) seconds = 0.12;
+    if (seconds > 15.0) seconds = 15.0;
+    [_lock lock];
+    double diff = fabs(seconds - _audioLANLockedDelay);
+    _audioLANLockedDelay = seconds;
+    _audioLANCalibrated = YES;
+    if (diff > 0.1) {
+        _audioPlayoutPrimed = NO;
+        NSUInteger bufferedFrames = _audioBuffer.length / sizeof(int16_t);
+        NSUInteger targetFrames = (NSUInteger)(seconds * (double)QY_SOURCE_SAMPLE_RATE);
+        if (bufferedFrames > targetFrames) {
+            NSUInteger dropBytes = (bufferedFrames - targetFrames) * sizeof(int16_t);
+            if (dropBytes > _audioBuffer.length) dropBytes = _audioBuffer.length;
+            [_audioBuffer replaceBytesInRange:NSMakeRange(0, dropBytes) withBytes:NULL length:0];
+        }
+        QYLog(@"LAN audio target delay set: %.3fs", seconds);
+    }
+    [_lock unlock];
+}
+
+- (void)appendAudioPCM:(NSData *)pcm {
+    if (pcm.length == 0) return;
+    NSUInteger usable = pcm.length & ~(NSUInteger)1;
+    if (usable == 0) return;
+    [_lock lock];
+    if (_audioSyncMode == 0) _audioSyncMode = QYAudioSyncModeUSB;
+    [_audioBuffer appendData:(usable == pcm.length ? pcm : [pcm subdataWithRange:NSMakeRange(0, usable)])];
+    _lastAudioTime = CFAbsoluteTimeGetCurrent();
+    _audioBytesReceived += usable;
+    const NSUInteger maxBytes = (NSUInteger)(20.0 * (double)QY_SOURCE_SAMPLE_RATE * sizeof(int16_t));
+    if (_audioBuffer.length > maxBytes) {
+        NSUInteger drop = _audioBuffer.length - maxBytes;
+        drop &= ~(NSUInteger)1;
+        if (drop > 0) [_audioBuffer replaceBytesInRange:NSMakeRange(0, drop) withBytes:NULL length:0];
+    }
+    [_lock unlock];
+    [[QYAudioMonitor shared] appendPCM:(usable == pcm.length ? pcm : [pcm subdataWithRange:NSMakeRange(0, usable)])];
 }
 
 - (void)resetAudio {
     [_lock lock];
     [_audioBuffer setLength:0];
-    _audioDelayPrepared = NO;
-    _audioPreparedHoldBytes = 0;
+    _audioPlayoutPrimed = NO;
+    _loggedAudioPrimed = NO;
+    _loggedAudioUnderflow = NO;
+    _audioUnderflows = 0;
+    _audioEmergencyTrims = 0;
     _audioRemainder = 0;
     _lastAudioTime = 0;
     _audioBytesReceived = 0;
+    _audioLastRate = 1.0;
+    _audioLastBufferedMs = 0;
+    _audioLastTargetMs = 0;
     [_lock unlock];
 }
 
 - (BOOL)audioReady {
     [_lock lock];
-    BOOL ready = (_audioBuffer.length > 0) && (CFAbsoluteTimeGetCurrent() - _lastAudioTime < 3.0);
+    BOOL ready = (_audioBytesReceived > 0) && (CFAbsoluteTimeGetCurrent() - _lastAudioTime < 3.0);
     [_lock unlock];
     return ready;
 }
 
 - (BOOL)renderOBSFloatFrames:(NSUInteger)frames sampleRate:(double)sampleRate into:(float *)out {
     if (frames == 0 || !out || sampleRate < 8000.0 || sampleRate > 192000.0) return NO;
-    double step = (double)QY_SOURCE_SAMPLE_RATE / sampleRate;
+    memset(out, 0, frames * sizeof(float));
     [_lock lock];
-    if (_audioBuffer.length == 0 || (CFAbsoluteTimeGetCurrent() - _lastAudioTime > 3.0)) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_audioBytesReceived == 0 || _lastAudioTime <= 0 || (now - _lastAudioTime > 3.0)) {
         [_lock unlock];
         return NO;
+    }
+    if (_audioSyncMode == 0) _audioSyncMode = QYAudioSyncModeUSB;
+    double targetSeconds = [self qyAudioTargetDelaySeconds];
+    if (targetSeconds < 0.12) targetSeconds = 0.12;
+    if (targetSeconds > 15.0) targetSeconds = 15.0;
+    NSUInteger targetFrames = (NSUInteger)llround(targetSeconds * (double)QY_SOURCE_SAMPLE_RATE);
+    if (targetFrames == 0) targetFrames = 1;
+    double bufferedFrames = (double)(_audioBuffer.length / sizeof(int16_t));
+    if (bufferedFrames > (double)targetFrames + 0.5 * (double)QY_SOURCE_SAMPLE_RATE) {
+        NSUInteger dropFrames = (NSUInteger)(bufferedFrames - (double)targetFrames);
+        NSUInteger dropBytes = dropFrames * sizeof(int16_t);
+        if (dropBytes > _audioBuffer.length) dropBytes = _audioBuffer.length;
+        [_audioBuffer replaceBytesInRange:NSMakeRange(0, dropBytes) withBytes:NULL length:0];
+        bufferedFrames = (double)(_audioBuffer.length / sizeof(int16_t));
+        _audioEmergencyTrims++;
+    }
+    double ratio = ((double)bufferedFrames - (double)targetFrames) / (double)targetFrames;
+    if (ratio < -1.0) ratio = -1.0;
+    double rate = 1.0 + ratio * 0.0025;
+    if (rate > 1.005) rate = 1.005;
+    if (rate < 0.995) rate = 0.995;
+    double step = ((double)QY_SOURCE_SAMPLE_RATE / sampleRate) * rate;
+    _audioLastRate = rate;
+    _audioLastBufferedMs = bufferedFrames * 1000.0 / (double)QY_SOURCE_SAMPLE_RATE;
+    _audioLastTargetMs = targetSeconds * 1000.0;
+    if (bufferedFrames < (double)targetFrames && !_audioPlayoutPrimed) {
+        _audioUnderflows++;
+        if (!_loggedAudioUnderflow) {
+            _loggedAudioUnderflow = YES;
+            QYLog(@"audio sync wait prefill: mode=%ld buffered=%.0fms target=%.0fms", (long)_audioSyncMode, _audioLastBufferedMs, _audioLastTargetMs);
+        }
+        [_lock unlock];
+        return YES;
+    }
+    if (!_audioPlayoutPrimed) {
+        _audioPlayoutPrimed = YES;
+    }
+    if (!_loggedAudioPrimed) {
+        _loggedAudioPrimed = YES;
+        QYLog(@"audio sync primed: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f", (long)_audioSyncMode, _audioLastBufferedMs, _audioLastTargetMs, rate);
     }
     double oldRemainder = _audioRemainder;
     double total = oldRemainder + (double)frames * step;
-    NSUInteger popFrames = (NSUInteger)floor(total);
-    _audioRemainder = total - (double)popFrames;
-    NSUInteger wantBytes = (popFrames + 2) * sizeof(int16_t);
-    int16_t *tmp = (int16_t *)calloc(popFrames + 2, sizeof(int16_t));
-    if (!tmp) {
-        [_lock unlock];
-        return NO;
-    }
-    if (_audioBuffer.length > 0) {
-        NSUInteger copyBytes = MIN(_audioBuffer.length, wantBytes);
-        memcpy(tmp, _audioBuffer.bytes, copyBytes);
-        NSUInteger consumeBytes = MIN(_audioBuffer.length, popFrames * sizeof(int16_t));
-        if (consumeBytes > 0) {
-            [_audioBuffer replaceBytesInRange:NSMakeRange(0, consumeBytes) withBytes:NULL length:0];
+    NSUInteger consumedFrames = (NSUInteger)floor(total);
+    NSUInteger needFrames = consumedFrames + 2;
+    if ((NSUInteger)bufferedFrames < needFrames) {
+        _audioUnderflows++;
+        _audioPlayoutPrimed = NO;
+        if (!_loggedAudioUnderflow) {
+            _loggedAudioUnderflow = YES;
+            QYLog(@"audio sync underflow: mode=%ld buffered=%.0fms target=%.0fms need=%.0fms", (long)_audioSyncMode, _audioLastBufferedMs, _audioLastTargetMs, needFrames * 1000.0 / (double)QY_SOURCE_SAMPLE_RATE);
         }
+        [_lock unlock];
+        return YES;
+    }
+    NSUInteger tmpFrames = needFrames;
+    int16_t *tmp = (int16_t *)calloc(tmpFrames, sizeof(int16_t));
+    if (!tmp) {
+        _audioPlayoutPrimed = NO;
+        [_lock unlock];
+        return YES;
+    }
+    NSUInteger copyBytes = MIN(_audioBuffer.length, tmpFrames * sizeof(int16_t));
+    memcpy(tmp, _audioBuffer.bytes, copyBytes);
+    NSUInteger consumeBytes = MIN(_audioBuffer.length, consumedFrames * sizeof(int16_t));
+    if (consumeBytes > 0) [_audioBuffer replaceBytesInRange:NSMakeRange(0, consumeBytes) withBytes:NULL length:0];
+    _audioRemainder = total - (double)consumedFrames;
+    if (now - _lastAudioSyncLogTime > 5.0) {
+        _lastAudioSyncLogTime = now;
+        QYLog(@"audio sync stats: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f underflows=%lu trims=%lu", (long)_audioSyncMode, bufferedFrames * 1000.0 / (double)QY_SOURCE_SAMPLE_RATE, _audioLastTargetMs, rate, (unsigned long)_audioUnderflows, (unsigned long)_audioEmergencyTrims);
     }
     [_lock unlock];
     for (NSUInteger i = 0; i < frames; i++) {
         double pos = oldRemainder + (double)i * step;
         NSUInteger idx = (NSUInteger)floor(pos);
         double frac = pos - (double)idx;
-        double a = (idx <= popFrames + 1) ? (double)tmp[idx] : 0.0;
-        double b = (idx + 1 <= popFrames + 1) ? (double)tmp[idx + 1] : a;
+        double a = (idx < tmpFrames) ? (double)tmp[idx] : 0.0;
+        double b = (idx + 1 < tmpFrames) ? (double)tmp[idx + 1] : a;
         out[i] = (float)((a + (b - a) * frac) / 32768.0);
     }
     free(tmp);
@@ -260,9 +359,12 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     NSUInteger bytes = _audioBytesReceived;
     double age = _lastAudioTime > 0 ? CFAbsoluteTimeGetCurrent() - _lastAudioTime : -1;
     NSUInteger buffered = _audioBuffer.length;
+    double targetMs = [self qyAudioTargetDelaySeconds] * 1000.0;
+    double rate = _audioLastRate > 0 ? _audioLastRate : 1.0;
+    NSUInteger underflows = _audioUnderflows;
     [_lock unlock];
     if (bytes == 0) return @"无声音";
-    return [NSString stringWithFormat:@"PCM %lu 字节 缓存%lu (%.1fs前)", (unsigned long)bytes, (unsigned long)buffered, age];
+    return [NSString stringWithFormat:@"PCM %lu 字节 缓存%.0fms/目标%.0fms 速率%.3f 欠载%lu (%.1fs前)", (unsigned long)bytes, buffered / 2.0 / 48.0, targetMs, rate, (unsigned long)underflows, age];
 }
 
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED {

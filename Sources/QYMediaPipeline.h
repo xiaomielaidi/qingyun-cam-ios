@@ -7,9 +7,18 @@
 // Pipeline: owns the latest remote video frame and PCM ring buffer, and builds
 // replacement CMSampleBuffers that match the original camera/microphone buffers.
 // ---------------------------------------------------------------------------
+typedef NS_ENUM(NSInteger, QYAudioSyncMode) {
+    QYAudioSyncModeUSB = 1,
+    QYAudioSyncModeLocal = 2,
+    QYAudioSyncModeLAN = 3,
+};
+
 @interface QYMediaPipeline : NSObject
 
 + (instancetype)shared;
+
+- (void)setAudioSyncMode:(QYAudioSyncMode)mode;
+- (void)setLANAudioTargetDelay:(double)seconds;
 
 - (void)setLatestVideoPixelBuffer:(CVPixelBufferRef)pixelBuffer;
 - (void)resetVideo;

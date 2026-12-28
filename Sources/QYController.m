@@ -316,6 +316,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
                 self->_usbStatus = @"USB 已收到音频数据";
             });
         }
+        [[QYMediaPipeline shared] setAudioSyncMode:QYAudioSyncModeUSB];
         [[QYMediaPipeline shared] appendAudioPCM:payload];
     }
 }
@@ -363,6 +364,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
             };
             _httpAudioSource = [[QYHttpAudioSource alloc] initWithURL:audioURL];
             _httpAudioSource.onData = ^(NSData *data) {
+                [[QYMediaPipeline shared] setAudioSyncMode:QYAudioSyncModeLAN];
                 [[QYMediaPipeline shared] appendAudioPCM:data];
             };
             _httpAudioSource.onStatus = ^(NSString *status) {
@@ -393,6 +395,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
                 if (weakSelf) [[QYMediaPipeline shared] setLatestVideoPixelBuffer:pixelBuffer];
             };
             _localSource.onAudioPCM = ^(NSData *pcm) {
+                [[QYMediaPipeline shared] setAudioSyncMode:QYAudioSyncModeLocal];
                 [[QYMediaPipeline shared] appendAudioPCM:pcm];
             };
             _localSource.onStatus = ^(NSString *status) {
