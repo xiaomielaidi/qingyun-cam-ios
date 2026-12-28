@@ -25,6 +25,7 @@ static NSString *const kQYKeyAudioMode       = @"qy.audioMode";
 static NSString *const kQYKeyAudioFollowVideo= @"qy.audioFollowVideo";
 static NSString *const kQYKeyMicMixVolume    = @"qy.micMixVolume";
 static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
+static NSString *const kQYKeyDefaultsVersion = @"qy.defaultsVersion";
 
 @implementation QYConfig
 
@@ -52,8 +53,8 @@ static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
         kQYKeyAutoEnableUSB : @NO,
         kQYKeyMirror        : @NO,
         kQYKeyRotation      : @0,
-        kQYKeyBlendEnabled  : @NO,
-        kQYKeyBlendOpacity  : @0.5,
+        kQYKeyBlendEnabled  : @YES,
+        kQYKeyBlendOpacity  : @0.95,
         kQYKeyPeriodicCamera: @NO,
         kQYKeyPeriodicInterval : @7200,
         kQYKeyPeriodicDuration : @2,
@@ -62,9 +63,17 @@ static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
         kQYKeyLocalLoop        : @YES,
         kQYKeyAudioMode        : @0,
         kQYKeyAudioFollowVideo : @YES,
-        kQYKeyMicMixVolume     : @0.10,
+        kQYKeyMicMixVolume     : @0.05,
         kQYKeyAudioInjectDelay : @0,
     }];
+    NSInteger defaultsVersion = [d integerForKey:kQYKeyDefaultsVersion];
+    if (defaultsVersion < 2) {
+        [d setBool:YES forKey:kQYKeyBlendEnabled];
+        [d setDouble:0.95 forKey:kQYKeyBlendOpacity];
+        [d setDouble:0.05 forKey:kQYKeyMicMixVolume];
+        [d setInteger:2 forKey:kQYKeyDefaultsVersion];
+        [d synchronize];
+    }
     _enabled       = [d boolForKey:kQYKeyEnabled];
     _micEnabled    = [d boolForKey:kQYKeyMicEnabled];
     _transport     = [d stringForKey:kQYKeyTransport] ?: @"auto";
@@ -138,6 +147,7 @@ static NSString *const kQYKeyAudioInjectDelay= @"qy.audioInjectDelayMs";
     [d setBool:_audioFollowVideo forKey:kQYKeyAudioFollowVideo];
     [d setDouble:_micMixVolume forKey:kQYKeyMicMixVolume];
     [d setInteger:_audioInjectDelayMs forKey:kQYKeyAudioInjectDelay];
+    [d setInteger:2 forKey:kQYKeyDefaultsVersion];
     [d synchronize];
     [[NSNotificationCenter defaultCenter] postNotificationName:QYConfigChangedNotification object:self];
 }

@@ -54,8 +54,6 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 @property (nonatomic, strong) UIButton *logButton;
 @property (nonatomic, strong) UISlider *micMixSlider;
 @property (nonatomic, strong) UILabel *micMixValueLabel;
-@property (nonatomic, strong) UITextField *delayField;
-@property (nonatomic, strong) UIButton *delayApplyButton;
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) UIButton *localVideoButton;
 @property (nonatomic, strong) UIButton *clearLocalVideoButton;
@@ -150,6 +148,21 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 
     self.transportControl = [[UISegmentedControl alloc] initWithItems:@[@"自动", @"局域网", @"USB", @"本地视频"]];
     self.transportControl.selectedSegmentIndex = 0;
+    self.transportControl.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    self.transportControl.layer.cornerRadius = 11;
+    self.transportControl.layer.masksToBounds = YES;
+    self.transportControl.tintColor = [UIColor whiteColor];
+    if (@available(iOS 13.0, *)) {
+        self.transportControl.selectedSegmentTintColor = [UIColor colorWithRed:0.12 green:0.52 blue:0.98 alpha:1];
+    }
+    [self.transportControl setTitleTextAttributes:@{
+        NSForegroundColorAttributeName : [UIColor colorWithWhite:1 alpha:0.92],
+        NSFontAttributeName : [UIFont boldSystemFontOfSize:15],
+    } forState:UIControlStateNormal];
+    [self.transportControl setTitleTextAttributes:@{
+        NSForegroundColorAttributeName : [UIColor whiteColor],
+        NSFontAttributeName : [UIFont boldSystemFontOfSize:16.5],
+    } forState:UIControlStateSelected];
     [self.transportControl addTarget:self action:@selector(onTransportChanged:) forControlEvents:UIControlEventValueChanged];
     [self.contentView addSubview:self.transportControl];
 
@@ -203,52 +216,15 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.micMixSlider = [[UISlider alloc] initWithFrame:CGRectZero];
     self.micMixSlider.minimumValue = 0.0;
     self.micMixSlider.maximumValue = 1.0;
-    self.micMixSlider.value = 0.1;
+    self.micMixSlider.value = 0.05;
     [self.micMixSlider addTarget:self action:@selector(onMicMixSlider:) forControlEvents:UIControlEventValueChanged];
     [self.contentView addSubview:self.micMixSlider];
 
     self.micMixValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.micMixValueLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1];
     self.micMixValueLabel.font = [UIFont systemFontOfSize:11];
-    self.micMixValueLabel.text = @"10%";
+    self.micMixValueLabel.text = @"5%";
     [self.contentView addSubview:self.micMixValueLabel];
-
-    UILabel *delayLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    delayLabel.tag = 108;
-    delayLabel.text = @"声音延迟";
-    delayLabel.textColor = [UIColor whiteColor];
-    delayLabel.font = [UIFont systemFontOfSize:12];
-    [self.contentView addSubview:delayLabel];
-
-    self.delayField = [[UITextField alloc] initWithFrame:CGRectZero];
-    self.delayField.text = @"185";
-    self.delayField.textColor = [UIColor whiteColor];
-    self.delayField.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
-    self.delayField.layer.cornerRadius = 8;
-    self.delayField.layer.borderWidth = 1;
-    self.delayField.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
-    self.delayField.font = [UIFont systemFontOfSize:14];
-    self.delayField.textAlignment = NSTextAlignmentCenter;
-    self.delayField.keyboardType = UIKeyboardTypeNumberPad;
-    self.delayField.returnKeyType = UIReturnKeyDone;
-    self.delayField.delegate = self;
-    [self.contentView addSubview:self.delayField];
-
-    UILabel *delayUnit = [[UILabel alloc] initWithFrame:CGRectZero];
-    delayUnit.tag = 109;
-    delayUnit.text = @"ms";
-    delayUnit.textColor = [UIColor colorWithWhite:0.72 alpha:1];
-    delayUnit.font = [UIFont systemFontOfSize:11];
-    [self.contentView addSubview:delayUnit];
-
-    self.delayApplyButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.delayApplyButton setTitle:@"应用" forState:UIControlStateNormal];
-    [self.delayApplyButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.delayApplyButton.titleLabel.font = [UIFont systemFontOfSize:12];
-    self.delayApplyButton.backgroundColor = [UIColor colorWithRed:0.23 green:0.51 blue:0.96 alpha:1];
-    self.delayApplyButton.layer.cornerRadius = 8;
-    [self.delayApplyButton addTarget:self action:@selector(onDelayApply:) forControlEvents:UIControlEventTouchUpInside];
-    [self.contentView addSubview:self.delayApplyButton];
 
     self.localVideoButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [self.localVideoButton setTitle:@"选择本地视频" forState:UIControlStateNormal];
@@ -323,14 +299,14 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.blendSlider = [[UISlider alloc] initWithFrame:CGRectZero];
     self.blendSlider.minimumValue = 0.0;
     self.blendSlider.maximumValue = 1.0;
-    self.blendSlider.value = 0.5;
+    self.blendSlider.value = 0.95;
     [self.blendSlider addTarget:self action:@selector(onBlendSlider:) forControlEvents:UIControlEventValueChanged];
     [self.contentView addSubview:self.blendSlider];
 
     self.blendValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.blendValueLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1];
     self.blendValueLabel.font = [UIFont systemFontOfSize:11];
-    self.blendValueLabel.text = @"50%";
+    self.blendValueLabel.text = @"95%";
     [self.contentView addSubview:self.blendValueLabel];
 
     UILabel *periodicLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -408,7 +384,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.scrollView.contentInset = inset;
     self.scrollView.scrollIndicatorInsets = inset;
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIView *target = self.delayField.isFirstResponder ? self.delayField : self.hostField;
+        UIView *target = self.hostField;
         CGRect rect = [target convertRect:target.bounds toView:self.contentView];
         [self.scrollView scrollRectToVisible:CGRectInset(rect, 0, -16) animated:YES];
     });
@@ -446,7 +422,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.logButton.frame = CGRectMake(x + w - 56, y - 1, 56, 28); y += 31;
     self.statusLabel.frame = CGRectMake(x, y, w, 82); y += 88;
     self.startButton.frame = CGRectMake(x, y, w, 42); y += 48;
-    self.transportControl.frame = CGRectMake(x, y, w, 34); y += 40;
+    self.transportControl.frame = CGRectMake(x, y, w, 46); y += 54;
     self.hostField.frame = CGRectMake(x, y, w, 46); y += 52;
     self.localVideoButton.frame = CGRectMake(x, y, 108, 34);
     self.clearLocalVideoButton.frame = CGRectMake(x + 112, y, 52, 34);
@@ -467,13 +443,7 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.micSwitch.frame = CGRectMake(x + w - 51, y, 51, 31); y += 36;
     micMixLabel.frame = CGRectMake(x, y, 78, 30);
     self.micMixSlider.frame = CGRectMake(x + 82, y + 2, w - 82 - 44, 28);
-    self.micMixValueLabel.frame = CGRectMake(x + w - 40, y, 40, 30); y += 34;
-    UILabel *delayLabel = (UILabel *)[self.contentView viewWithTag:108];
-    UILabel *delayUnit = (UILabel *)[self.contentView viewWithTag:109];
-    delayLabel.frame = CGRectMake(x, y, 78, 34);
-    self.delayField.frame = CGRectMake(x + 82, y, 78, 34);
-    delayUnit.frame = CGRectMake(x + 166, y, 30, 34);
-    self.delayApplyButton.frame = CGRectMake(x + w - 64, y, 64, 34); y += 38;
+    self.micMixValueLabel.frame = CGRectMake(x + w - 40, y, 40, 30); y += 36;
     mirrorLabel.frame = CGRectMake(x, y, 100, 34);
     self.mirrorSwitch.frame = CGRectMake(x + 100, y, 51, 31);
     self.rotationButton.frame = CGRectMake(x + w - 104, y, 104, 34); y += 36;
@@ -514,9 +484,6 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     self.localLoopSwitch.on = cfg.localLoop;
     self.micMixSlider.value = (float)cfg.micMixVolume;
     self.micMixValueLabel.text = [NSString stringWithFormat:@"%.0f%%", cfg.micMixVolume * 100.0];
-    if (!self.delayField.isFirstResponder) {
-        self.delayField.text = [NSString stringWithFormat:@"%ld", (long)cfg.audioInjectDelayMs];
-    }
     NSString *intervalText = QYFormatPeriodicInterval(cfg.periodicInterval);
     [self.periodicIntervalButton setTitle:intervalText forState:UIControlStateNormal];
     NSInteger durIdx = MAX(1, MIN(3, cfg.periodicDuration)) - 1;
@@ -559,10 +526,6 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
     if (!self.micMixSlider.isTracking && fabs(self.micMixSlider.value - cfg.micMixVolume) > 0.005) {
         self.micMixSlider.value = (float)cfg.micMixVolume;
         self.micMixValueLabel.text = [NSString stringWithFormat:@"%.0f%%", cfg.micMixVolume * 100.0];
-    }
-    if (!self.delayField.isFirstResponder) {
-        NSString *want = [NSString stringWithFormat:@"%ld", (long)cfg.audioInjectDelayMs];
-        if (![self.delayField.text isEqualToString:want]) self.delayField.text = want;
     }
 }
 
@@ -636,34 +599,8 @@ static NSString *QYFormatPeriodicInterval(NSInteger seconds) {
 
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
-    if (textField == self.delayField) {
-        [self applyDelayFromField];
-    }
     [textField resignFirstResponder];
     return YES;
-}
-
-- (void)textFieldDidEndEditing:(UITextField *)textField {
-    if (textField == self.delayField) {
-        [self applyDelayFromField];
-    }
-}
-
-- (void)applyDelayFromField {
-    NSInteger ms = [[self.delayField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] integerValue];
-    if (ms < 0) ms = 0;
-    if (ms > 5000) ms = 5000;
-    self.delayField.text = [NSString stringWithFormat:@"%ld", (long)ms];
-    QYConfig *cfg = [QYConfig shared];
-    if (cfg.audioInjectDelayMs == ms) return;
-    cfg.audioInjectDelayMs = ms;
-    [cfg save];
-    self.hintLabel.text = [NSString stringWithFormat:@"声音延迟已设为 %ld ms（USB 模式生效）", (long)ms];
-}
-
-- (void)onDelayApply:(UIButton *)sender {
-    [self.delayField resignFirstResponder];
-    [self applyDelayFromField];
 }
 
 - (void)onApply:(UIButton *)sender {
