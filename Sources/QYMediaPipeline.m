@@ -35,6 +35,15 @@ static double QYResidentMemoryMB(void) {
     return -1.0;
 }
 
+static double QYFootprintMB(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (double)info.phys_footprint / (1024.0 * 1024.0);
+    }
+    return -1.0;
+}
+
 #pragma mark - Helpers
 
 static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_t height) {
@@ -192,6 +201,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         _ciContext = [CIContext contextWithOptions:@{
             kCIContextWorkingColorSpace : [NSNull null],
             kCIContextCacheIntermediates : @NO,
+            kCIContextUseSoftwareRenderer : @YES,
         }];
         _rgbColorSpace = CGColorSpaceCreateDeviceRGB();
     }
@@ -246,6 +256,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     _ciContext = [CIContext contextWithOptions:@{
         kCIContextWorkingColorSpace : [NSNull null],
         kCIContextCacheIntermediates : @NO,
+        kCIContextUseSoftwareRenderer : @YES,
     }];
     [_ciContextLock unlock];
     [_lock lock];
@@ -596,7 +607,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         NSUInteger logPoolSkips = _videoPoolPressureSkips;
         NSUInteger logBlendSkips = _blendSkips;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            QYLog(@"audio sync stats: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f underflows=%lu trims=%lu videoSkips=%lu poolSkips=%lu blendSkips=%lu rss=%.1fMB avail=%.1fMB", (long)logMode, logBufferedMs, logTargetMs, logRate, (unsigned long)logUnderflows, (unsigned long)logTrims, (unsigned long)logVideoSkips, (unsigned long)logPoolSkips, (unsigned long)logBlendSkips, QYResidentMemoryMB(), QYAvailableMemoryMB());
+            QYLog(@"audio sync stats: mode=%ld buffered=%.0fms target=%.0fms rate=%.4f underflows=%lu trims=%lu videoSkips=%lu poolSkips=%lu blendSkips=%lu rss=%.1fMB footprint=%.1fMB avail=%.1fMB", (long)logMode, logBufferedMs, logTargetMs, logRate, (unsigned long)logUnderflows, (unsigned long)logTrims, (unsigned long)logVideoSkips, (unsigned long)logPoolSkips, (unsigned long)logBlendSkips, QYResidentMemoryMB(), QYFootprintMB(), QYAvailableMemoryMB());
         });
     }
     [_lock unlock];
