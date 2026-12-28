@@ -115,6 +115,9 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     uint64_t _pendingBlendSerial;
     NSUInteger _blendFrames;
     NSUInteger _blendSkips;
+    CFAbsoluteTime _lastAvailCheck;
+    double _lastAvailMB;
+    BOOL _loggedLowMemory;
 }
 - (CVPixelBufferRef)copyLatestVideoBuffer CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)copyPixelBufferForFormat:(uint32_t)format width:(size_t)width height:(size_t)height CF_RETURNS_RETAINED;
@@ -916,8 +919,22 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         CVPixelBufferRelease(prepared);
         return NULL;
     }
+    CFAbsoluteTime availNow = CFAbsoluteTimeGetCurrent();
+    if (availNow - _lastAvailCheck >= 1.0) {
+        _lastAvailCheck = availNow;
+        _lastAvailMB = QYAvailableMemoryMB();
+    }
+    if (_lastAvailMB > 0.0 && _lastAvailMB < 35.0) {
+        if (!_loggedLowMemory) {
+            _loggedLowMemory = YES;
+            QYLog(@"low available memory %.1fMB: temporarily keeping original camera", _lastAvailMB);
+        }
+        CVPixelBufferRelease(prepared);
+        return NULL;
+    }
+    BOOL allowBlend = cfg.blendEnabled && !(_lastAvailMB > 0.0 && _lastAvailMB < 70.0);
     CVPixelBufferRef transferSrc = prepared;
-    if (cfg.blendEnabled) {
+    if (allowBlend) {
         CVPixelBufferRetain(origImage);
         [_lock lock];
         if (_pendingBlendCamera) CVPixelBufferRelease(_pendingBlendCamera);
@@ -935,7 +952,7 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         transferSrc = blended;
     }
     OSStatus ts = VTPixelTransferSessionTransferImage(_pixelTransferSession, transferSrc, origImage);
-    if (cfg.blendEnabled) CVPixelBufferRelease(transferSrc);
+    if (allowBlend) CVPixelBufferRelease(transferSrc);
     else CVPixelBufferRelease(prepared);
     if (ts != noErr) {
         if (!_loggedTransferFail) {
