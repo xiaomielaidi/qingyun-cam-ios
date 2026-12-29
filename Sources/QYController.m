@@ -89,10 +89,6 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
                                                  selector:@selector(appWillEnterForeground:)
                                                      name:UIApplicationWillEnterForegroundNotification
                                                    object:nil];
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(memoryWarning:)
-                                                     name:UIApplicationDidReceiveMemoryWarningNotification
-                                                   object:nil];
     }
     return self;
 }
@@ -117,10 +113,6 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
         [self updateSources];
         [self updateAudioMonitor];
     });
-}
-
-- (void)memoryWarning:(NSNotification *)note {
-    [[QYMediaPipeline shared] handleMemoryWarning];
 }
 
 - (void)configDidChange:(NSNotification *)note {
@@ -518,7 +510,7 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 - (void)setupPreviewLink {
     if (_previewLink) return;
     _previewLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onPreviewTick:)];
-    _previewLink.preferredFramesPerSecond = 15;
+    _previewLink.preferredFramesPerSecond = 30;
     [_previewLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 
