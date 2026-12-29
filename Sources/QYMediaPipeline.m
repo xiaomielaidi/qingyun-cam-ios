@@ -1072,8 +1072,6 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         targetChanged = YES;
     }
     if (_preparedSource) prepared = CVPixelBufferRetain(_preparedSource);
-    uint64_t preparedSerial = _preparedSourceSerial;
-    uint64_t latestSerial = _latestVideoSerial;
     [_lock unlock];
     if (targetChanged) {
         if (!_loggedFirstVideoConvert) {
@@ -1083,11 +1081,6 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         [self scheduleVideoPrepare];
     }
     if (!prepared) return NULL;
-    if (preparedSerial + 90 < latestSerial) {
-        CVPixelBufferRelease(prepared);
-        __sync_fetch_and_add(&_videoConversionSkips, 1);
-        return NULL;
-    }
     BOOL cpuPath = QYCPUBlendPathEnabled(cfg);
     if (cfg.blendEnabled && cpuPath) {
         CVPixelBufferRetain(origImage);
@@ -1117,6 +1110,21 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
                 _loggedFirstVideoReplace = YES;
                 QYLog(@"first video replacement frame: CPU BGRA blend -> VTPixelTransfer format=%u %zux%zu", dstFormat, dstWidth, dstHeight);
             }
+            return NULL;
+        }
+        if (cfg.blendEnabled && cpuPath) {
+            if (!_pixelTransferSession) {
+                OSStatus cts = VTPixelTransferSessionCreate(kCFAllocatorDefault, &_pixelTransferSession);
+                if (cts != noErr) _pixelTransferSession = NULL;
+            }
+            if (_pixelTransferSession) {
+                OSStatus ots = VTPixelTransferSessionTransferImage(_pixelTransferSession, prepared, origImage);
+                if (ots != noErr && !_loggedTransferFail) {
+                    _loggedTransferFail = YES;
+                    QYLog(@"CPU fallback VTPixelTransferSessionTransferImage failed: %d", (int)ots);
+                }
+            }
+            CVPixelBufferRelease(prepared);
             return NULL;
         }
     }
