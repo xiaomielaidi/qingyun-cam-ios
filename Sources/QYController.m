@@ -516,11 +516,33 @@ static const void *kQYPreviewDisplayLayerKey = &kQYPreviewDisplayLayerKey;
 #pragma mark - Preview overlay
 
 - (void)setupPreviewLink {
-    _previewLink = nil;
+    if (_previewLink) return;
+    _previewLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onPreviewTick:)];
+    _previewLink.preferredFramesPerSecond = 15;
+    [_previewLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 
 - (void)registerPreviewLayer:(AVCaptureVideoPreviewLayer *)previewLayer {
-    (void)previewLayer;
+    if (!previewLayer) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!previewLayer) return;
+        @synchronized (self->_previewLayers) {
+            [self->_previewLayers addObject:previewLayer];
+        }
+        AVSampleBufferDisplayLayer *dl = objc_getAssociatedObject(previewLayer, kQYPreviewDisplayLayerKey);
+        if (!dl) {
+            dl = [[AVSampleBufferDisplayLayer alloc] init];
+            dl.videoGravity = AVLayerVideoGravityResizeAspectFill;
+            dl.backgroundColor = [UIColor blackColor].CGColor;
+            dl.hidden = YES;
+            objc_setAssociatedObject(previewLayer, kQYPreviewDisplayLayerKey, dl, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            QYLog(@"attached preview overlay to %@", previewLayer);
+        }
+        dl.frame = previewLayer.bounds;
+        if (dl.superlayer != previewLayer) {
+            [previewLayer addSublayer:dl];
+        }
+    });
 }
 
 - (void)onPreviewTick:(CADisplayLink *)link {

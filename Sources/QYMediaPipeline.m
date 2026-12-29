@@ -827,7 +827,11 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
             __sync_fetch_and_add(&_videoPoolPressureSkips, 1);
             return NULL;
         }
-        if (cr != kCVReturnSuccess) return NULL;
+        if (cr != kCVReturnSuccess) {
+            CVReturn cr2 = CVPixelBufferCreate(kCFAllocatorDefault, width, height, format,
+                                               (__bridge CFDictionaryRef)attrs, &pb);
+            if (cr2 != kCVReturnSuccess) return NULL;
+        }
     } else {
         CVReturn cr = CVPixelBufferCreate(kCFAllocatorDefault, width, height, format,
                                           (__bridge CFDictionaryRef)attrs, &pb);
@@ -1147,15 +1151,6 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
             }
             return NULL;
         }
-        CVPixelBufferRef yuvWork = [self copyPixelBufferForFormat:kCVPixelFormatType_420YpCbCr8PlanarFullRange width:dstWidth height:dstHeight];
-        if (yuvWork) {
-            BOOL ok = QYBlendBGRAInto420f(prepared, origImage, yuvWork, cfg.blendOpacity);
-            if (ok) QYCopy420fPlanes(yuvWork, origImage);
-            else __sync_fetch_and_add(&_blendSkips, 1);
-            CVPixelBufferRelease(yuvWork);
-        }
-        CVPixelBufferRelease(prepared);
-        return NULL;
     }
 
     if (!_pixelTransferSession) {
