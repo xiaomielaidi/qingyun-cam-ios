@@ -79,105 +79,51 @@ static inline uint8_t QYClampByte(double v) {
     return (uint8_t)lrint(v);
 }
 
-static void QYRGBToYUVFullRange(uint8_t r, uint8_t g, uint8_t b,
-                                uint8_t *py, uint8_t *pu, uint8_t *pv) {
-    double R = (double)r / 255.0;
-    double G = (double)g / 255.0;
-    double B = (double)b / 255.0;
-    double Y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
-    double U = (B - Y) / 1.8556 + 0.5;
-    double V = (R - Y) / 1.5748 + 0.5;
-    *py = QYClampByte(Y * 255.0);
-    *pu = QYClampByte(U * 255.0);
-    *pv = QYClampByte(V * 255.0);
-}
-
-static BOOL QYBlendBGRAInto420f(CVPixelBufferRef obsBGRA, CVPixelBufferRef camYUV,
-                                CVPixelBufferRef dstYUV, double opacity) {
-    if (!obsBGRA || !camYUV || !dstYUV) return NO;
+static BOOL QYBlendBGRABuffers(CVPixelBufferRef obsBGRA, CVPixelBufferRef camBGRA,
+                               CVPixelBufferRef dstBGRA, double opacity) {
+    if (!obsBGRA || !camBGRA || !dstBGRA) return NO;
     if (CVPixelBufferGetPixelFormatType(obsBGRA) != kCVPixelFormatType_32BGRA) return NO;
-    size_t w = CVPixelBufferGetWidth(dstYUV);
-    size_t h = CVPixelBufferGetHeight(dstYUV);
+    if (CVPixelBufferGetPixelFormatType(camBGRA) != kCVPixelFormatType_32BGRA) return NO;
+    if (CVPixelBufferGetPixelFormatType(dstBGRA) != kCVPixelFormatType_32BGRA) return NO;
+    size_t w = CVPixelBufferGetWidth(dstBGRA);
+    size_t h = CVPixelBufferGetHeight(dstBGRA);
     if (w == 0 || h == 0) return NO;
-    if (CVPixelBufferGetPlaneCount(camYUV) < 3 || CVPixelBufferGetPlaneCount(dstYUV) < 3) return NO;
 
     CVPixelBufferLockBaseAddress(obsBGRA, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferLockBaseAddress(camYUV, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferLockBaseAddress(dstYUV, 0);
+    CVPixelBufferLockBaseAddress(camBGRA, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(dstBGRA, 0);
 
     const uint8_t *ob = (const uint8_t *)CVPixelBufferGetBaseAddress(obsBGRA);
     size_t obRow = CVPixelBufferGetBytesPerRow(obsBGRA);
+    const uint8_t *cb = (const uint8_t *)CVPixelBufferGetBaseAddress(camBGRA);
+    size_t cbRow = CVPixelBufferGetBytesPerRow(camBGRA);
+    uint8_t *db = (uint8_t *)CVPixelBufferGetBaseAddress(dstBGRA);
+    size_t dbRow = CVPixelBufferGetBytesPerRow(dstBGRA);
 
-    const uint8_t *camY = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(camYUV, 0);
-    size_t camYRow = CVPixelBufferGetBytesPerRowOfPlane(camYUV, 0);
-    const uint8_t *camCb = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(camYUV, 1);
-    size_t camCbRow = CVPixelBufferGetBytesPerRowOfPlane(camYUV, 1);
-    const uint8_t *camCr = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(camYUV, 2);
-    size_t camCrRow = CVPixelBufferGetBytesPerRowOfPlane(camYUV, 2);
-
-    uint8_t *dstY = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dstYUV, 0);
-    size_t dstYRow = CVPixelBufferGetBytesPerRowOfPlane(dstYUV, 0);
-    uint8_t *dstCb = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dstYUV, 1);
-    size_t dstCbRow = CVPixelBufferGetBytesPerRowOfPlane(dstYUV, 1);
-    uint8_t *dstCr = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dstYUV, 2);
-    size_t dstCrRow = CVPixelBufferGetBytesPerRowOfPlane(dstYUV, 2);
-
-    if (!ob || !camY || !camCb || !camCr || !dstY || !dstCb || !dstCr) {
+    if (!ob || !cb || !db) {
         CVPixelBufferUnlockBaseAddress(obsBGRA, kCVPixelBufferLock_ReadOnly);
-        CVPixelBufferUnlockBaseAddress(camYUV, kCVPixelBufferLock_ReadOnly);
-        CVPixelBufferUnlockBaseAddress(dstYUV, 0);
+        CVPixelBufferUnlockBaseAddress(camBGRA, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferUnlockBaseAddress(dstBGRA, 0);
         return NO;
     }
     double op = MAX(0.0, MIN(1.0, opacity));
     double inv = 1.0 - op;
 
     for (size_t y = 0; y < h; y++) {
-        const uint8_t *obRowPtr = ob + y * obRow;
-        uint8_t *dstYRowPtr = dstY + y * dstYRow;
+        const uint8_t *oRow = ob + y * obRow;
+        const uint8_t *cRow = cb + y * cbRow;
+        uint8_t *dRow = db + y * dbRow;
         for (size_t x = 0; x < w; x++) {
-            uint8_t b = obRowPtr[x * 4 + 0];
-            uint8_t g = obRowPtr[x * 4 + 1];
-            uint8_t r = obRowPtr[x * 4 + 2];
-            uint8_t oy, ou, ov;
-            QYRGBToYUVFullRange(r, g, b, &oy, &ou, &ov);
-            uint8_t cy = camY[y * camYRow + x];
-            dstYRowPtr[x] = QYClampByte((double)oy * op + (double)cy * inv);
-            if ((x & 1) == 0 && (y & 1) == 0) {
-                size_t cx = x >> 1, cy2 = y >> 1;
-                uint8_t cu = camCb[cy2 * camCbRow + cx];
-                uint8_t cv = camCr[cy2 * camCrRow + cx];
-                dstCb[cy2 * dstCbRow + cx] = QYClampByte((double)ou * op + (double)cu * inv);
-                dstCr[cy2 * dstCrRow + cx] = QYClampByte((double)ov * op + (double)cv * inv);
-            }
+            size_t i = x * 4;
+            dRow[i + 0] = QYClampByte((double)oRow[i + 0] * op + (double)cRow[i + 0] * inv);
+            dRow[i + 1] = QYClampByte((double)oRow[i + 1] * op + (double)cRow[i + 1] * inv);
+            dRow[i + 2] = QYClampByte((double)oRow[i + 2] * op + (double)cRow[i + 2] * inv);
+            dRow[i + 3] = 255;
         }
     }
     CVPixelBufferUnlockBaseAddress(obsBGRA, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferUnlockBaseAddress(camYUV, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferUnlockBaseAddress(dstYUV, 0);
-    return YES;
-}
-
-static BOOL QYCopy420fPlanes(CVPixelBufferRef src, CVPixelBufferRef dst) {
-    if (!src || !dst) return NO;
-    if (CVPixelBufferGetPlaneCount(src) < 3 || CVPixelBufferGetPlaneCount(dst) < 3) return NO;
-    if (CVPixelBufferGetWidth(src) != CVPixelBufferGetWidth(dst) ||
-        CVPixelBufferGetHeight(src) != CVPixelBufferGetHeight(dst)) return NO;
-    CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferLockBaseAddress(dst, 0);
-    for (size_t p = 0; p < 3; p++) {
-        size_t sRow = CVPixelBufferGetBytesPerRowOfPlane(src, p);
-        size_t dRow = CVPixelBufferGetBytesPerRowOfPlane(dst, p);
-        size_t h = CVPixelBufferGetHeightOfPlane(src, p);
-        const uint8_t *s = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(src, p);
-        uint8_t *d = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, p);
-        if (!s || !d) { continue; }
-        size_t row = MIN(sRow, dRow);
-        for (size_t y = 0; y < h; y++) {
-            memcpy(d + y * dRow, s + y * sRow, row);
-        }
-    }
-    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferUnlockBaseAddress(dst, 0);
+    CVPixelBufferUnlockBaseAddress(camBGRA, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(dstBGRA, 0);
     return YES;
 }
 
@@ -258,7 +204,6 @@ static CFStringRef QYCopyPixelBufferPoolKey(uint32_t format, size_t width, size_
     BOOL _blendPending;
     CVPixelBufferRef _pendingBlendCamera;
     CVPixelBufferRef _blendedFrame;
-    CVPixelBufferRef _blendedYUV;
     uint64_t _pendingBlendSerial;
     NSUInteger _blendFrames;
     NSUInteger _blendSkips;
@@ -353,7 +298,6 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     if (_preparedSource) CVPixelBufferRelease(_preparedSource);
     if (_pendingBlendCamera) CVPixelBufferRelease(_pendingBlendCamera);
     if (_blendedFrame) CVPixelBufferRelease(_blendedFrame);
-    if (_blendedYUV) CVPixelBufferRelease(_blendedYUV);
     if (_rgbColorSpace) CGColorSpaceRelease(_rgbColorSpace);
     if (_pixelTransferSession) CFRelease(_pixelTransferSession);
 }
@@ -377,7 +321,6 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
     if (_preparedSource) { CVPixelBufferRelease(_preparedSource); _preparedSource = NULL; }
     if (_pendingBlendCamera) { CVPixelBufferRelease(_pendingBlendCamera); _pendingBlendCamera = NULL; }
     if (_blendedFrame) { CVPixelBufferRelease(_blendedFrame); _blendedFrame = NULL; }
-    if (_blendedYUV) { CVPixelBufferRelease(_blendedYUV); _blendedYUV = NULL; }
     _lastVideoTime = 0;
     _preparedSourceSerial = 0;
     _latestVideoSerial++;
@@ -995,24 +938,41 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
                 QYConfig *cfg = [QYConfig shared];
                 if (cfg.blendEnabled) {
                     if (QYCPUBlendPathEnabled(cfg)) {
-                        CVPixelBufferRef yuvWork = [self copyPixelBufferForFormat:kCVPixelFormatType_420YpCbCr8PlanarFullRange width:tw height:th];
-                        if (yuvWork) {
-                            BOOL ok = QYBlendBGRAInto420f(obs, cam, yuvWork, cfg.blendOpacity);
-                            if (ok) {
-                                [_lock lock];
-                                if (_latestVideo != NULL) {
-                                    if (_blendedYUV) CVPixelBufferRelease(_blendedYUV);
-                                    _blendedYUV = yuvWork;
-                                    yuvWork = NULL;
-                                    _blendFrames++;
-                                    _cpuBlendCount++;
+                        if (!_pixelTransferSession) {
+                            OSStatus cts = VTPixelTransferSessionCreate(kCFAllocatorDefault, &_pixelTransferSession);
+                            if (cts != noErr) _pixelTransferSession = NULL;
+                        }
+                        CVPixelBufferRef camBGRA = _pixelTransferSession ? [self copyPixelBufferForFormat:kCVPixelFormatType_32BGRA width:tw height:th] : NULL;
+                        if (camBGRA) {
+                            OSStatus conv = VTPixelTransferSessionTransferImage(_pixelTransferSession, cam, camBGRA);
+                            BOOL ok = NO;
+                            if (conv == noErr) {
+                                CVPixelBufferRef blendOut = [self copyPixelBufferForFormat:kCVPixelFormatType_32BGRA width:tw height:th];
+                                if (blendOut) {
+                                    ok = QYBlendBGRABuffers(obs, camBGRA, blendOut, cfg.blendOpacity);
+                                    if (ok) {
+                                        [_lock lock];
+                                        if (_latestVideo != NULL) {
+                                            if (_blendedFrame) CVPixelBufferRelease(_blendedFrame);
+                                            _blendedFrame = blendOut;
+                                            blendOut = NULL;
+                                            _blendFrames++;
+                                            _cpuBlendCount++;
+                                        }
+                                        [_lock unlock];
+                                    } else {
+                                        __sync_fetch_and_add(&_blendSkips, 1);
+                                        __sync_fetch_and_add(&_cpuBlendFailures, 1);
+                                    }
+                                    if (blendOut) CVPixelBufferRelease(blendOut);
+                                } else {
+                                    __sync_fetch_and_add(&_blendSkips, 1);
                                 }
-                                [_lock unlock];
                             } else {
                                 __sync_fetch_and_add(&_blendSkips, 1);
                                 __sync_fetch_and_add(&_cpuBlendFailures, 1);
                             }
-                            if (yuvWork) CVPixelBufferRelease(yuvWork);
+                            CVPixelBufferRelease(camBGRA);
                         } else {
                             __sync_fetch_and_add(&_blendSkips, 1);
                         }
@@ -1136,18 +1096,26 @@ static void QYCopySampleAttachments(CMSampleBufferRef original, CMSampleBufferRe
         _pendingBlendCamera = origImage;
         _pendingBlendSerial++;
         _blendPending = YES;
-        CVPixelBufferRef blendedYUV = _blendedYUV ? CVPixelBufferRetain(_blendedYUV) : NULL;
+        CVPixelBufferRef blended = _blendedFrame ? CVPixelBufferRetain(_blendedFrame) : NULL;
         [_lock unlock];
         [self scheduleBlend];
-        if (blendedYUV) {
+        if (blended) {
             CVPixelBufferRelease(prepared);
-            if (!QYCopy420fPlanes(blendedYUV, origImage)) {
-                __sync_fetch_and_add(&_videoConversionSkips, 1);
+            if (!_pixelTransferSession) {
+                OSStatus cts = VTPixelTransferSessionCreate(kCFAllocatorDefault, &_pixelTransferSession);
+                if (cts != noErr) _pixelTransferSession = NULL;
             }
-            CVPixelBufferRelease(blendedYUV);
+            if (_pixelTransferSession) {
+                OSStatus ts = VTPixelTransferSessionTransferImage(_pixelTransferSession, blended, origImage);
+                if (ts != noErr && !_loggedTransferFail) {
+                    _loggedTransferFail = YES;
+                    QYLog(@"CPU VTPixelTransferSessionTransferImage failed: %d", (int)ts);
+                }
+            }
+            CVPixelBufferRelease(blended);
             if (!_loggedFirstVideoReplace) {
                 _loggedFirstVideoReplace = YES;
-                QYLog(@"first video replacement frame: CPU YUV blend format=%u %zux%zu", dstFormat, dstWidth, dstHeight);
+                QYLog(@"first video replacement frame: CPU BGRA blend -> VTPixelTransfer format=%u %zux%zu", dstFormat, dstWidth, dstHeight);
             }
             return NULL;
         }
